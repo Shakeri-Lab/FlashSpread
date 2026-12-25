@@ -292,7 +292,7 @@ def create_renewal_engine(
     epsilon: float = RENEWAL_DEFAULTS["epsilon"],
     tau_max: float = RENEWAL_DEFAULTS["tau_max"],
     steps_per_launch: int = RENEWAL_DEFAULTS["steps_per_launch"],
-    seed: int = 12345,
+    seed: int | None = None,
     use_mixed_precision: bool = False,
     csr_strategy: str = "auto",
     nodes_per_block: int = 8,
@@ -320,7 +320,8 @@ def create_renewal_engine(
         epsilon: Maximum per-step hazard scale used for adaptive tau.
         tau_max: Maximum simulated time advanced by one internal step.
         steps_per_launch: Internal steps in a CUDA Graph replay.
-        seed: Base random seed.
+        seed: Base random seed. ``None`` draws a fresh one, reported by the
+            engine's ``seed`` property.
         use_mixed_precision: Compact fused state/infectivity and edge weights;
             age and all arithmetic remain fp32 to preserve renewal-clock progress.
         csr_strategy: Fused traversal strategy: auto/thread/warp/merge.
@@ -334,11 +335,12 @@ def create_renewal_engine(
         Appropriate engine variant based on options.
     """
     from ..config import _ResolvedEnginePlan
+    from ..core.host_rng import resolve_seed
 
     plan = _ResolvedEnginePlan(
         family="renewal",
         device=device,
-        seed=seed,
+        seed=resolve_seed(seed),
         options={
             "use_cuda_graph": use_cuda_graph,
             "nonmarkov_edges": nonmarkov_edges,
@@ -368,7 +370,7 @@ def create_markovian_engine(
     theta: float = MARKOVIAN_DEFAULTS["theta"],
     tau_min: float = 1e-6,
     tau_max: float = MARKOVIAN_DEFAULTS["tau_max"],
-    seed: int = 12345,
+    seed: int | None = None,
     use_cuda_graph: bool = False,
     steps_per_launch: int = MARKOVIAN_DEFAULTS["steps_per_launch"],
 ):
@@ -383,7 +385,8 @@ def create_markovian_engine(
         theta: Target fraction of nodes transitioning in a step.
         tau_min: Preferred time-step floor; ``max_prob`` takes precedence.
         tau_max: Maximum time step.
-        seed: Base random seed.
+        seed: Base random seed. ``None`` draws a fresh one, reported by the
+            engine's ``seed`` property.
         use_cuda_graph: Batch fixed-shape built-in SIS/SIR steps in a captured
             CUDA Graph. Disabled by default to preserve one-step granularity.
         steps_per_launch: Internal steps advanced by one CUDA Graph replay.
@@ -392,11 +395,12 @@ def create_markovian_engine(
         Eager or CUDA Graph Markovian engine with recommended defaults.
     """
     from ..config import _ResolvedEnginePlan
+    from ..core.host_rng import resolve_seed
 
     plan = _ResolvedEnginePlan(
         family="markovian",
         device=device,
-        seed=seed,
+        seed=resolve_seed(seed),
         options={
             "max_prob": max_prob,
             "theta": theta,
@@ -429,10 +433,14 @@ def create_engine(
     The family-specific factory functions remain compatible adapters around the
     same typed plan and constructor. Passing both ``config`` and legacy engine
     keywords is an error.
+
+    ``seed=None`` draws a fresh seed, so separate calls give independent runs. Read
+    it back from the engine's ``seed`` property to repeat one.
     """
     import torch
 
     from ..config import EngineConfig
+    from ..core.host_rng import resolve_seed
     from ..utils import is_markovian
 
     if config is not None and engine_kwargs:
@@ -440,6 +448,7 @@ def create_engine(
             "pass either config=EngineConfig(...) or legacy engine keyword "
             "arguments, not both"
         )
+    seed = resolve_seed(seed)
     markovian = is_markovian(model)
     if config is not None:
         resolved_device = torch.device(device)
@@ -468,15 +477,13 @@ def create_engine(
             resolved_device,
             markovian=markovian,
             model=model,
-            seed=12345 if seed is None else seed,
+            seed=seed,
         )
         # Policy resolution uses a normalized torch.device, while constructors
         # retain the caller's historical device argument representation.
         return _create_from_plan(graph, model, replace(plan, device=device))
 
-    kwargs = dict(engine_kwargs)
-    if seed is not None:
-        kwargs.setdefault("seed", seed)
+    kwargs = dict(engine_kwargs, seed=seed)
     if markovian:
         return create_markovian_engine(graph, model, device=device, **kwargs)
 
@@ -517,7 +524,7 @@ def create_ensemble_engine(
     *,
     device: str | torch.device | None = None,
     backend: str = "auto",
-    seed: int = 12345,
+    seed: int | None = None,
     epsilon: float = RENEWAL_DEFAULTS["epsilon"],
     max_prob: float = MARKOVIAN_DEFAULTS["max_prob"],
     theta: float = MARKOVIAN_DEFAULTS["theta"],
@@ -539,6 +546,9 @@ def create_ensemble_engine(
     models retain the reference rate/transition phases after the tiled gather.
     The specialized path remains a multi-phase eager step with one host
     validation read; it is not one monolithic kernel or a captured CUDA Graph.
+
+    ``seed=None`` draws a fresh seed, so two ensembles can be pooled. Read it back
+    from the engine's ``seed`` property to repeat one.
 
     The scalar :class:`flashspread.Simulator` intentionally does not dispatch
     here: its single-clock :class:`flashspread.Trajectory` contract is
@@ -568,9 +578,11 @@ def create_ensemble_engine(
     ):
         raise ValueError("ensemble tile controls require backend='tiled'")
 
+    from ..core.host_rng import resolve_seed
+
     common = dict(
         device=resolved_device,
-        seed=seed,
+        seed=resolve_seed(seed),
         epsilon=epsilon,
         max_prob=max_prob,
         theta=theta,

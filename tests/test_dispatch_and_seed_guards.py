@@ -394,3 +394,74 @@ def test_seed_is_rejected_when_the_engine_cannot_use_it():
         Simulator(graph, model, device="cpu", engine=engine, seed=5)
     with pytest.raises(TypeError, match="reseed"):
         Simulator(graph, model, device="cpu", engine=engine).run(until=1.0, seed=5)
+
+
+# --------------------------------------------------------------------------
+# Unseeded runs are independent, and can still be repeated
+# --------------------------------------------------------------------------
+
+
+def test_unseeded_simulations_differ_and_report_a_seed_that_repeats_them():
+    """``seed=None`` used to mean 12345, so replicates were identical copies."""
+    graph, model = _small_simulation()
+
+    def final_state(sim):
+        sim.seed_infection(20).run(until=8.0)
+        return sim.engine.state.clone()
+
+    first, second = (Simulator(graph, model, device="cpu") for _ in range(2))
+    state = final_state(first)
+    assert first.seed != second.seed
+    assert not torch.equal(state, final_state(second))
+    assert torch.equal(
+        state, final_state(Simulator(graph, model, device="cpu", seed=first.seed))
+    )
+    assert torch.equal(state, final_state(first.reset()))
+
+
+def test_every_factory_draws_a_fresh_seed_and_keeps_an_explicit_one():
+    from flashspread.engines import (
+        create_engine,
+        create_ensemble_engine,
+        create_markovian_engine,
+        create_renewal_engine,
+    )
+    from flashspread.models import SISModel
+
+    graph, model = _small_simulation()
+    reference = dict(use_cuda_graph=False, use_fused=False, nonmarkov_edges=False)
+    for make in (
+        lambda **kw: create_engine(graph, model, device="cpu", **kw),
+        lambda **kw: create_engine(graph, SISModel(), device="cpu", **kw),
+        lambda **kw: create_renewal_engine(graph, model, device="cpu", **reference, **kw),
+        lambda **kw: create_markovian_engine(graph, SISModel(), device="cpu", **kw),
+        lambda **kw: create_ensemble_engine(graph, model, 2, device="cpu", **kw),
+    ):
+        assert len({make().seed for _ in range(4)}) == 4
+        assert make(seed=41).seed == 41
+
+
+def test_fresh_seeds_do_not_come_from_the_global_generators():
+    """Forked workers inherit identical global generators and must still differ."""
+    import random
+
+    import numpy as np
+
+    from flashspread.core.host_rng import resolve_seed
+
+    drawn = set()
+    for _ in range(3):
+        random.seed(0)
+        np.random.seed(0)
+        torch.manual_seed(0)
+        drawn.add(resolve_seed(None))
+    assert len(drawn) == 3
+    assert all(seed == int(float(seed)) for seed in drawn)
+
+
+def test_run_seed_becomes_the_reported_seed():
+    graph, model = _small_simulation()
+    sim = Simulator(graph, model, device="cpu", seed=3)
+    assert sim.seed == 3
+    sim.seed_infection(20).run(until=1.0, seed=9)
+    assert sim.seed == 9

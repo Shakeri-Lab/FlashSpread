@@ -304,6 +304,11 @@ class MarkovianEngine:
         # Precompute model parameters on device
         self.model.prepare(self.device)
 
+    @property
+    def seed(self) -> int:
+        """Base seed of this engine's private random streams."""
+        return self._seed
+
     def reseed(self, seed: int) -> None:
         """Reseed the private transition/initialization stream in place."""
         self._seed = normalize_seed(seed)

@@ -73,10 +73,12 @@ class Simulator:
         graph: a :class:`GraphCSR` or a generated graph exposing one as ``csr``.
         model: a compartmental model (``SISModel``, ``SIRModel``, ``SEIRModel``).
         device: ``"cuda"``, ``"cpu"``, a ``torch.device``, or None to auto-detect.
-        seed: base RNG seed, for reproducible runs. Engines draw from private
-            streams, so the global Python, NumPy, and PyTorch generators are never
-            touched. A custom model that uses those must seed them itself, for
-            example with :func:`flashspread.seed_everything`.
+        seed: base RNG seed, for reproducible runs. ``None`` draws a fresh one, so
+            unseeded simulations are independent; read it back from :attr:`seed`
+            to repeat one. Engines draw from private streams, so the global
+            Python, NumPy, and PyTorch generators are never touched. A custom
+            model that uses those must seed them itself, for example with
+            :func:`flashspread.seed_everything`.
         config: optional immutable :class:`EngineConfig`. It replaces legacy
             engine-selection keywords; passing both is an error.
         engine: optional pre-built engine to use verbatim (escape hatch); when
@@ -200,6 +202,14 @@ class Simulator:
     def engine(self):
         """The engine instance this facade is driving."""
         return self._engine
+
+    @property
+    def seed(self) -> int | None:
+        """Base seed of the random stream in use, including one drawn for you.
+
+        ``None`` only if an injected custom engine does not report its seed.
+        """
+        return getattr(self._engine, "seed", None)
 
     @property
     def num_nodes(self) -> int:

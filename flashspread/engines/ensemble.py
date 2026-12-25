@@ -307,6 +307,11 @@ class ReferenceEnsembleEngine:
         elif self.seed_counter is not None:
             self._fill_seed_counter(effective_seed)
 
+    @property
+    def seed(self) -> int:
+        """Base seed of this engine's private random streams."""
+        return self._base_seed
+
     def reseed(self, seed: int) -> None:
         """Reset every private stream without changing simulation tensors."""
         self._base_seed = normalize_seed(seed)

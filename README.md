@@ -286,6 +286,11 @@ granularity. The fused scalar CUDA Graph engine double-buffers and rounds an odd
 batch size up to the next even value; inspect `sim.steps_per_launch` for the effective
 window.
 
+Without `seed=`, each simulation or ensemble draws a fresh seed, so unseeded replicates are
+independent. Read it back from `sim.seed` or `engine.seed` to repeat a run. Seeds control
+private random streams only; the global Python, NumPy, and PyTorch generators are never
+touched.
+
 `reset()` reproduces the base random stream. `reset(episode=k)` derives an independent
 episode stream by mixing `(base_seed, k)`. That derivation is deliberately not
 `base_seed + k`, which made `(seed=100, episode=1)` and `(seed=101, episode=0)` the same

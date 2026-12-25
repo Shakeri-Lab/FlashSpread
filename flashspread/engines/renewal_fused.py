@@ -497,6 +497,11 @@ class RenewalEngineFused:
             return self._next_infectivity
         return self._constant_infectivity_snapshot(self.next_state)
 
+    @property
+    def seed(self) -> int:
+        """Base seed of this engine's private random streams."""
+        return self._base_seed
+
     def reseed(self, seed: int) -> None:
         """Reseed device-visible transition and initial-condition streams."""
         self._base_seed = normalize_seed(seed)

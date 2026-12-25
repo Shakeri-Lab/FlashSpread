@@ -178,6 +178,11 @@ class RenewalEngine:
             self.model.prepare(self.device)
         self._rate_evaluator = self.model.compute_rates
 
+    @property
+    def seed(self) -> int:
+        """Base seed of this engine's private random streams."""
+        return self._seed
+
     def reseed(self, seed: int) -> None:
         """Start fresh private RNG streams without changing simulation state."""
         self._seed = normalize_seed(seed)

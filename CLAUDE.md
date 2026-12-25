@@ -168,6 +168,9 @@ let the `tl.static_assert` in `_bernoulli_from_words` enforce it.
   seeded results are bitwise unchanged. A custom model that draws from the global generators
   must seed them itself. `seed=` with `engine=` now reseeds the injected engine; it was
   silently ignored before.
+- **Unseeded runs.** Without `seed=`, `Simulator` and the engine factories draw a fresh seed
+  and report it as `.seed`; every unseeded run used to be the same seed-12345 trajectory.
+  Pass `seed=` in tests and benchmarks. Engine classes constructed directly keep 12345.
 - **Large-N initial conditions.** `seed_infection` draws seeds with `sample_distinct_nodes`,
   which keeps the historical `randperm(N)[:k]` for `N <= 2**22` and switches to O(k)
   rejection sampling above it. Initial conditions at or below ~4.19M nodes are therefore

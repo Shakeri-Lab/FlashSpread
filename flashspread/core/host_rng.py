@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import operator
+import secrets
 
 import torch
 
@@ -32,6 +33,17 @@ def normalize_seed(seed: int, *, name: str = "seed") -> int:
             f"[-2**63, 2**64-1], got {seed}"
         )
     return seed & UINT64_MASK
+
+
+def resolve_seed(seed: int | None) -> int:
+    """Return ``seed``, or a fresh one from the operating system for ``None``.
+
+    The operating system, not a global generator, so that runs in forked worker
+    processes, which inherit identical global generators, still differ. A fresh
+    seed has 53 bits: enough to make collisions negligible, and few enough that a
+    recorded value survives a float64 column in JSON, CSV, or a spreadsheet.
+    """
+    return secrets.randbits(53) if seed is None else seed
 
 
 def offset_seed(base_seed: int, offset: int, *, name: str = "offset") -> int:
@@ -139,6 +151,7 @@ __all__ = [
     "normalize_seed",
     "offset_seed",
     "project_seed",
+    "resolve_seed",
     "signed_int64",
     "splitmix64_word",
 ]
