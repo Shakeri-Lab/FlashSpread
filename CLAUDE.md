@@ -213,10 +213,10 @@ ruff check flashspread tests examples \
 
 For GPU tests, install `.[dev,gpu]` and run `python -m pytest -m gpu`, or submit
 `slurm/run_gpu_validation.sbatch`, which runs the whole `gpu` selection and writes a JSON
-report to shared storage. The latest complete local run collects **426 tests**: the full
-invocation reports **371 passed, 55 skipped**, and `-m "not gpu"` (what CI runs) reports
-**371 passed, 5 skipped, 50 deselected**. Measured on Python 3.11.14, PyTorch 2.5.1+cu121,
-Triton 3.1.0. Quote the environment whenever you quote the counts — the skip total moves
+report to shared storage. The latest complete local run collects **450 tests**: the full
+invocation reports **395 passed, 55 skipped**, and `-m "not gpu"` (what CI runs) reports
+**395 passed, 2 skipped, 53 deselected**. Measured on Python 3.12.3, PyTorch 2.16.0+cpu,
+Triton 3.9.0. Quote the environment whenever you quote the counts — the skip total moves
 with Triton and CUDA availability, so a bare number goes stale silently.
 
 Kernel tests that execute under `TRITON_INTERPRET=1` are gated by

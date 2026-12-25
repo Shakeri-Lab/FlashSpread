@@ -410,9 +410,9 @@ ruff check flashspread tests \
 ```
 
 CUDA/Triton tests skip automatically when a GPU is unavailable. The suite collects
-**426 tests**; on a CPU-only host the full invocation reports **371 passed, 55 skipped**,
-and `-m "not gpu"` reports **371 passed, 5 skipped, 50 deselected** (Python 3.11.14,
-PyTorch 2.5.1+cu121, Triton 3.1.0). Counts depend on the environment, so they are quoted
+**450 tests**; on a CPU-only host the full invocation reports **395 passed, 55 skipped**,
+and `-m "not gpu"` reports **395 passed, 2 skipped, 53 deselected** (Python 3.12.3,
+PyTorch 2.16.0+cpu, Triton 3.9.0). Counts depend on the environment, so they are quoted
 with it.
 
 Every push and pull request runs Ruff and the CPU suite on Python 3.10-3.12
