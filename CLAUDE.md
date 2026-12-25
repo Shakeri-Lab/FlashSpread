@@ -163,6 +163,11 @@ let the `tl.static_assert` in `_bernoulli_from_words` enforce it.
   step costs the same whether or not an event is accepted.
 - **Episode streams.** `reset(episode=k)` for `k != 0` now yields different streams.
   `reset()`, `reset(episode=0)` and every base-seed run are bitwise unchanged.
+- **Global generators.** `Simulator` no longer seeds Python, NumPy, or Torch globally; doing
+  so repeated every `np.random` draw in a parameter sweep. Engine streams are private, so
+  seeded results are bitwise unchanged. A custom model that draws from the global generators
+  must seed them itself. `seed=` with `engine=` now reseeds the injected engine; it was
+  silently ignored before.
 - **Large-N initial conditions.** `seed_infection` draws seeds with `sample_distinct_nodes`,
   which keeps the historical `randperm(N)[:k]` for `N <= 2**22` and switches to O(k)
   rejection sampling above it. Initial conditions at or below ~4.19M nodes are therefore

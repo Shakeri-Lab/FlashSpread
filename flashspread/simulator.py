@@ -33,7 +33,6 @@ from .trajectory import Trajectory
 from .utils import (
     is_markovian,
     resolve_device,
-    seed_everything,
     state_names,
     validate_compartment,
 )
@@ -74,11 +73,15 @@ class Simulator:
         graph: a :class:`GraphCSR` or a generated graph exposing one as ``csr``.
         model: a compartmental model (``SISModel``, ``SIRModel``, ``SEIRModel``).
         device: ``"cuda"``, ``"cpu"``, a ``torch.device``, or None to auto-detect.
-        seed: base RNG seed, for reproducible runs.
+        seed: base RNG seed, for reproducible runs. Engines draw from private
+            streams, so the global Python, NumPy, and PyTorch generators are never
+            touched. A custom model that uses those must seed them itself, for
+            example with :func:`flashspread.seed_everything`.
         config: optional immutable :class:`EngineConfig`. It replaces legacy
             engine-selection keywords; passing both is an error.
         engine: optional pre-built engine to use verbatim (escape hatch); when
-            given, engine auto-selection is skipped.
+            given, engine auto-selection is skipped. It keeps its own random
+            stream unless ``seed`` is also given, which reseeds it.
         **engine_kwargs: forwarded to the engine factory (e.g. ``epsilon``,
             ``tau_max``, ``steps_per_launch``, ``use_cuda_graph``).
 
@@ -121,11 +124,11 @@ class Simulator:
         self._has_stepped = False
         self._seeded_compartments: set[int] = set()
 
-        if self._seed is not None:
-            seed_everything(self._seed)
         if self._engine_override is not None:
             self._engine = self._engine_override
             self._validate_engine_override()
+            if self._seed is not None:
+                self._reseed(self._seed)
             return
 
         # Import engine dispatch only when auto-building a simulation. An
@@ -140,6 +143,14 @@ class Simulator:
             seed=self._seed,
             **self._engine_kwargs,
         )
+
+    def _reseed(self, seed: int) -> None:
+        """Restart the engine's private random stream from ``seed``."""
+        if not callable(getattr(self._engine, "reseed", None)):
+            raise TypeError(
+                "seed= cannot take effect: the injected engine has no reseed() method"
+            )
+        self._engine.reseed(seed)
 
     def _validate_engine_override(self) -> None:
         """Ensure facade metadata describes the injected engine truthfully."""
@@ -273,8 +284,6 @@ class Simulator:
         ``(101, episode=0)`` the same stream, so a seed x episode sweep drew far
         fewer distinct streams than it appeared to.
         """
-        if self._seed is not None and episode is None:
-            seed_everything(self._seed)
         self._engine.reset(episode=episode)
         # A reset returns to t=0 with an empty population, so a fresh initial
         # condition is legitimate again.
@@ -338,9 +347,7 @@ class Simulator:
             A :class:`~flashspread.Trajectory`.
         """
         if seed is not None:
-            seed_everything(seed)
-            if hasattr(self._engine, "reseed"):
-                self._engine.reseed(seed)
+            self._reseed(seed)
 
         if not np.isfinite(until):
             raise ValueError(f"until must be finite, got {until}")

@@ -324,3 +324,73 @@ def test_injected_engine_accepts_an_unindexed_device_request():
     engine = RenewalEngine(graph, model, device="cpu")
     sim = Simulator(graph, model, device="cpu", engine=engine)
     assert torch.device(sim.device) == torch.device(engine.device)
+
+
+# --------------------------------------------------------------------------
+# Seeds act on the engine, never on the process-global generators
+# --------------------------------------------------------------------------
+
+
+def _small_simulation():
+    import flashspread as fs
+
+    graph = fs.regular_graph(256, degree=6, seed=0, device="cpu", algorithm="circulant")
+    return graph, SEIRModel(beta=0.4)
+
+
+def test_simulator_leaves_the_global_generators_alone():
+    """A seeded simulation inside a sweep must not reset the sweep's own draws.
+
+    ``seed=`` used to reseed Python, NumPy, and Torch globally, so every
+    ``np.random`` draw after the first repeated the same value.
+    """
+    import random
+
+    import numpy as np
+
+    graph, model = _small_simulation()
+
+    def global_state():
+        name, keys, *rest = np.random.get_state()
+        return random.getstate(), (name, keys.tobytes(), *rest), (
+            torch.random.get_rng_state().numpy().tobytes()
+        )
+
+    before = global_state()
+    for seed in (7, None):
+        sim = Simulator(graph, model, device="cpu", seed=seed).seed_infection(20)
+        sim.run(until=2.0)
+        sim.reset().seed_infection(20)
+        sim.run(until=2.0, seed=11)
+        sim.reset(episode=2)
+    assert global_state() == before
+
+
+def test_seed_takes_effect_on_an_injected_engine():
+    from flashspread.engines.renewal import RenewalEngine
+
+    graph, model = _small_simulation()
+
+    def final_state(engine_seed, **kwargs):
+        engine = RenewalEngine(graph, model, device="cpu", seed=engine_seed)
+        sim = Simulator(graph, model, device="cpu", engine=engine, **kwargs)
+        sim.seed_infection(20).run(until=5.0)
+        return sim.engine.state
+
+    assert torch.equal(final_state(1, seed=5), final_state(5))
+    assert not torch.equal(final_state(1), final_state(5))
+
+
+def test_seed_is_rejected_when_the_engine_cannot_use_it():
+    from flashspread.engines.renewal import RenewalEngine
+
+    graph, model = _small_simulation()
+
+    class Unseedable(RenewalEngine):
+        reseed = None
+
+    engine = Unseedable(graph, model, device="cpu")
+    with pytest.raises(TypeError, match="reseed"):
+        Simulator(graph, model, device="cpu", engine=engine, seed=5)
+    with pytest.raises(TypeError, match="reseed"):
+        Simulator(graph, model, device="cpu", engine=engine).run(until=1.0, seed=5)

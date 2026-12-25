@@ -70,7 +70,11 @@ def resolve_device(device: str | _DeviceLike | None = None) -> _DeviceLike:
 
 
 def seed_everything(seed: int) -> None:
-    """Seed Python, NumPy, and Torch from one PyTorch-range 64-bit word."""
+    """Seed the global Python, NumPy, and Torch generators from one 64-bit word.
+
+    For user code only: FlashSpread engines draw from private streams, which
+    ``seed=`` controls, and never read or reset these generators.
+    """
     import random
 
     import numpy as np
