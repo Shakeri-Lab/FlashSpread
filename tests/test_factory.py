@@ -252,3 +252,51 @@ def test_direct_engines_reject_wrong_model_family_and_duplicate_inducers():
     model.inducer_states = [model.infected, model.infected]
     with pytest.raises(ValueError, match="duplicates"):
         MarkovianEngine(graph, model, device="cpu")
+
+
+def test_default_step_cap_follows_the_model_family():
+    """Renewal runs default to the cap behind the recorded fidelity results.
+
+    With 1.0, the default epidemic lagged the exact one by twice as much.
+    """
+    import inspect
+
+    from flashspread import EngineConfig, GraphCSR, Simulator
+    from flashspread.engines import create_engine, ensemble, markovian, renewal
+    from flashspread.engines import renewal_fused, renewal_tunable
+
+    graph = GraphCSR(torch.tensor([[0, 1], [1, 0]]), 2)
+    for model, default in ((SEIRModel(), 0.1), (SISModel(), 1.0)):
+        for tau_max, expected in ((None, default), (0.4, 0.4)):
+            config = EngineConfig(tau_max=tau_max)
+            options = {} if tau_max is None else {"tau_max": tau_max}
+            engines = [
+                Simulator(graph, model, device="cpu", config=config).engine,
+                Simulator(graph, model, device="cpu", **options).engine,
+                create_engine(graph, model, device="cpu", **options),
+                create_ensemble_engine(graph, model, 2, device="cpu", **options),
+                ensemble.ReferenceEnsembleEngine(graph, model, 2, **options),
+            ]
+            assert [engine.tau_max for engine in engines] == [expected] * 5
+
+    # The CUDA classes cannot be built here, so check what they declare.
+    for module, base, expected in (
+        (renewal, "RenewalEngine", 0.1),
+        (renewal_fused, "RenewalEngineFused", 0.1),
+        (renewal_tunable, "RenewalEngineTunable", 0.1),
+        (markovian, "MarkovianEngine", 1.0),
+        (ensemble, "EnsembleEngine", None),
+    ):
+        parameters = inspect.signature(getattr(module, base)).parameters
+        assert parameters["tau_max"].default == expected
+
+
+def test_markovian_step_floor_is_checked_against_the_family_default():
+    from flashspread import EngineConfig
+
+    config = EngineConfig(tau_min=0.5)
+    config.resolve(torch.device("cpu"), markovian=True, model=SISModel())
+    with pytest.raises(ValueError, match="tau_min"):
+        EngineConfig(tau_min=2.0).resolve(
+            torch.device("cpu"), markovian=True, model=SISModel()
+        )

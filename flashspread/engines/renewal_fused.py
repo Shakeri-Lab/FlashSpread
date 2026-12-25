@@ -109,7 +109,7 @@ class RenewalEngineFused:
         model,
         device: str | torch.device = "cuda",
         epsilon: float = 0.03,
-        tau_max: float = 1.0,
+        tau_max: float = 0.1,
         seed: int = 12345,
         bf16_weights: bool = False,
         use_mixed_precision: bool = False,

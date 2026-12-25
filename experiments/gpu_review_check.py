@@ -6,7 +6,7 @@ It changes nothing in the package. Five independent parts:
   throughput  one engine, one setting, two degree-8 graphs: the circulant used by the
               published benchmarks and a random regular graph
   lag         epidemic timing against exact event-driven simulation, for the default
-              ``tau_max=1.0`` and for the ``tau_max=0.1`` every fidelity script uses
+              ``tau_max=0.1`` and for the former default of 1.0
   recording   where ``run(until=100)`` really stops and how it samples, with defaults
   nan         whether a NaN node age is detected or silently ignored
   stepper     prototype of a fixed-step scheme (see ``FixedStepSEIR``): accuracy, and

@@ -96,7 +96,7 @@ model = fs.SEIRModel(
     mean_ir=7.5,
     median_ir=5.0,
 )
-config = fs.EngineConfig(epsilon=0.03, tau_max=1.0)
+config = fs.EngineConfig(epsilon=0.03, tau_max=0.1)
 
 sim = fs.Simulator(graph, model, seed=0, config=config).seed_infection(100)
 trajectory = sim.run(until=50.0, record_every=1.0)
@@ -175,7 +175,7 @@ config = fs.EngineConfig(
     compact=False,
     batch_steps=50,
     epsilon=0.03,
-    tau_max=1.0,
+    tau_max=None,            # 0.1 for renewal models, 1.0 for Markovian ones
 )
 ```
 
@@ -279,6 +279,10 @@ Validate tolerance sensitivity and agreement with an exact reference for the mod
 observable of interest. No universal error floor is claimed for the current-rate
 implementation.
 
+`tau_max` is in the model's time unit. It defaults to 0.1 for renewal models, the value behind
+the recorded fidelity results, and to 1.0 for Markovian ones. The cap sets the step whenever
+little is happening, so raise it if a long horizon with a quiet tail takes too many steps.
+
 `run(until=...)` stops after the first completed internal step or CUDA Graph window at or
 beyond the requested horizon. `trajectory.times[-1]` is the actual end time. Eager
 execution gives one-step granularity; smaller `batch_steps` gives tighter batched
@@ -350,8 +354,8 @@ before each target, not phases observed along one simulated trajectory. Renewal 
 fractions `(S, E, I, R)` are `(0.98, 0.01, 0.01, 0)`,
 `(0.45, 0.15, 0.25, 0.15)`, and `(0.05, 0.02, 0.03, 0.90)`; SIS infected fractions are
 `0.01`, `0.25`, and `0.03`. Regular cases use a seeded exact-simple circulant, not a
-uniform random-regular sample. Timings exclude construction, checkpoint restoration, and
-warmup.
+uniform random-regular sample. Renewal and ensemble cases use `tau_max=1.0`, the default when
+they were recorded. Timings exclude construction, checkpoint restoration, and warmup.
 
 These are synchronized wall-time measurements, not a hardware-counter roofline result.
 The available Nsight Compute run lacked GPU performance-counter permission, so no

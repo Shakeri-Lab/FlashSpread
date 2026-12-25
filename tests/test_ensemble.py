@@ -362,7 +362,7 @@ def test_compact_fused_seir_storage_omits_full_step_scratch_and_is_reset_safe():
     assert not bool(engine.state.any())
     assert not bool(engine.rates.any())
     assert not bool(engine.age.any())
-    assert torch.equal(engine.tau, torch.ones(3))
+    assert torch.equal(engine.tau, torch.full((3,), engine.tau_max))
     assert not bool(engine.current_time.any())
     assert not bool(engine.total_events.any())
     assert not bool(engine._infectious_mask.any())

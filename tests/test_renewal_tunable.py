@@ -103,6 +103,7 @@ def test_multiplier_repeats_only_rate_hook_and_dense_copy_resets():
         model,
         device="cpu",
         seed=8,
+        tau_max=1.0,
         compute_multiplier=3,
         dense_pressure=True,
     )

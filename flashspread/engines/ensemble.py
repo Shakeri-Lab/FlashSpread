@@ -23,6 +23,7 @@ import operator
 
 import torch
 
+from . import MARKOVIAN_DEFAULTS, RENEWAL_DEFAULTS
 from ..core.ensemble_reference import (
     reference_ensemble_infectivity_csr,
     reference_ensemble_influence_csr,
@@ -103,7 +104,7 @@ class ReferenceEnsembleEngine:
         seed: Base seed. Replica and stream-domain ids are mixed into it.
         epsilon: Renewal adaptive-step bound.
         max_prob, theta, tau_min: Markovian adaptive-step controls.
-        tau_max: Maximum step for either family.
+        tau_max: Maximum step. ``None`` uses the default of the model's family.
 
     Notes:
         Authoritative node tensors use ``[N, R]`` layout. The ordinary
@@ -132,7 +133,7 @@ class ReferenceEnsembleEngine:
         max_prob: float = 0.1,
         theta: float = 0.01,
         tau_min: float = 1e-6,
-        tau_max: float = 1.0,
+        tau_max: float | None = None,
         _storage_profile: str = "full",
     ):
         self.replicas = _positive_integer("replicas", replicas)
@@ -175,6 +176,9 @@ class ReferenceEnsembleEngine:
             )
         self._storage_profile = _storage_profile
 
+        if tau_max is None:
+            defaults = MARKOVIAN_DEFAULTS if self._markovian else RENEWAL_DEFAULTS
+            tau_max = defaults["tau_max"]
         self.tau_max = validate_fp32_control("tau_max", tau_max, positive=True)
         if self._markovian:
             self.epsilon = epsilon
@@ -646,7 +650,7 @@ class EnsembleEngine(ReferenceEnsembleEngine):
         max_prob: float = 0.1,
         theta: float = 0.01,
         tau_min: float = 1e-6,
-        tau_max: float = 1.0,
+        tau_max: float | None = None,
         nodes_per_program: int = 8,
         replicas_per_tile: int | None = None,
     ):

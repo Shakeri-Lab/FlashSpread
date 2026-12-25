@@ -45,6 +45,7 @@ from flashspread.core.network import _circulant_memory_plan  # noqa: E402
 
 SCHEMA_VERSION = "flashspread.ensemble_acceptance.v3"
 CHECKPOINT_FRACTIONS = _acceptance.CHECKPOINT_FRACTIONS
+TAU_MAX = _acceptance.TAU_MAX
 WARMUP_MINIMUM_CALLS = _acceptance.WARMUP_MINIMUM_CALLS
 WARMUP_MINIMUM_DURATION_SECONDS = _acceptance.WARMUP_MINIMUM_DURATION_SECONDS
 _INT32_MAX = torch.iinfo(torch.int32).max
@@ -448,6 +449,7 @@ def _make_engine(args: argparse.Namespace):
         device=args.device,
         backend="tiled",
         seed=args.seed,
+        tau_max=TAU_MAX,
     )
     if type(engine).__name__ != "EnsembleEngine":
         raise RuntimeError("backend='tiled' did not create EnsembleEngine")

@@ -60,7 +60,7 @@ def _weighted_graph() -> GraphCSR:
 def test_inherited_step_dispatches_nonmarkov_pressure_rates_and_reset():
     model = _TrackedNonMarkovModel()
     engine = RenewalEngineNonMarkov(
-        _weighted_graph(), model, device="cpu", seed=4
+        _weighted_graph(), model, device="cpu", seed=4, tau_max=1.0
     )
     initial_state = torch.tensor([1, 0, 1], dtype=torch.int32)
     initial_age = torch.tensor([2.0, 0.0, 4.0])

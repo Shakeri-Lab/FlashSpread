@@ -57,6 +57,7 @@ PRESETS = {
     "ba-warp": ("ba", "warp", "constant", "fp32", False),
     "ba-merge": ("ba", "merge", "constant", "fp32", False),
 }
+TAU_MAX = 1.0  # as in the recorded evidence; the renewal default is 0.1
 WARMUP_MINIMUM_CALLS = 5
 WARMUP_MINIMUM_DURATION_SECONDS = 0.25
 _INT32_MAX = torch.iinfo(torch.int32).max
@@ -346,7 +347,7 @@ def _make_simulator(args: argparse.Namespace):
     config = fs.EngineConfig(
         backend="fused", execution="cuda_graph", traversal=traversal,
         transmission=transmission, precision=precision, compact=compact,
-        batch_steps=args.batch_steps,
+        batch_steps=args.batch_steps, tau_max=TAU_MAX,
     )
     simulator = fs.Simulator(graph, model, device=args.device, seed=args.seed, config=config)
     csr = graph.csr if hasattr(graph, "csr") else graph
@@ -508,7 +509,7 @@ def _workload(args: argparse.Namespace) -> dict[str, Any]:
         "engine_config": {
             "backend": "fused", "execution": "cuda_graph", "traversal": traversal,
             "transmission": transmission, "precision": precision, "compact": compact,
-            "batch_steps_requested": args.batch_steps,
+            "batch_steps_requested": args.batch_steps, "tau_max": TAU_MAX,
         },
         "checkpoint_ages": {"E": 2.0, "I": 1.5},
         "warmup_policy": {

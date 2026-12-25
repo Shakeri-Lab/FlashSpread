@@ -188,6 +188,10 @@ class EngineConfig:
     The legacy keyword flags remain supported by :class:`Simulator`; new code
     can use this immutable object so invalid combinations fail before an engine
     allocates memory or captures a CUDA Graph.
+
+    ``tau_max`` caps one internal step, in the model's time unit. ``None`` uses the
+    default of the model's family: 0.1 for renewal models, 1.0 for Markovian ones.
+    The engine's ``tau_max`` attribute holds the value in use.
     """
 
     backend: Backend = "auto"
@@ -198,7 +202,7 @@ class EngineConfig:
     compact: bool = False
     batch_steps: int = 50
     epsilon: float = 0.03
-    tau_max: float = 1.0
+    tau_max: float | None = None
     max_prob: float = 0.1
     theta: float = 0.01
     tau_min: float = 1e-6
@@ -247,13 +251,13 @@ class EngineConfig:
         if integer_fields["batch_steps"] <= 0:
             raise ValueError("batch_steps must be positive")
 
-        for name in ("epsilon", "tau_max", "max_prob", "theta", "tau_min"):
+        for name in ("epsilon", "max_prob", "theta", "tau_min"):
             validate_fp32_control(name, getattr(self, name), positive=True)
+        if self.tau_max is not None:
+            validate_fp32_control("tau_max", self.tau_max, positive=True)
 
         if self.epsilon <= 0.0:
             raise ValueError("epsilon must be finite and positive")
-        if self.tau_max <= 0.0:
-            raise ValueError("tau_max must be finite and positive")
         if not 0.0 < self.max_prob < 1.0:
             raise ValueError("max_prob must be finite and in (0, 1)")
         if self.theta <= 0.0:
@@ -313,7 +317,12 @@ class EngineConfig:
             raise ValueError("transmission is not configurable for Markovian models")
         if markovian and self.precision != "fp32":
             raise ValueError("precision is not configurable for Markovian models")
-        if markovian and self.tau_min > self.tau_max:
+        tau_max = self.tau_max
+        if tau_max is None:
+            from .engines import MARKOVIAN_DEFAULTS, RENEWAL_DEFAULTS
+
+            tau_max = (MARKOVIAN_DEFAULTS if markovian else RENEWAL_DEFAULTS)["tau_max"]
+        if markovian and self.tau_min > tau_max:
             raise ValueError("Markovian models require tau_min <= tau_max")
 
         traversal = self.traversal
@@ -339,7 +348,7 @@ class EngineConfig:
                     "max_prob": self.max_prob,
                     "theta": self.theta,
                     "tau_min": self.tau_min,
-                    "tau_max": self.tau_max,
+                    "tau_max": tau_max,
                 },
             )
 
@@ -362,7 +371,7 @@ class EngineConfig:
                 "csr_strategy": traversal,
                 "steps_per_launch": self.batch_steps,
                 "epsilon": self.epsilon,
-                "tau_max": self.tau_max,
+                "tau_max": tau_max,
                 "nodes_per_block": self.nodes_per_block,
                 "lanes_per_node": self.lanes_per_node,
                 "edges_per_merge_block": self.edges_per_merge_block,

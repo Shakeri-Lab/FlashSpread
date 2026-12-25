@@ -24,7 +24,7 @@ graph = fs.regular_graph(
     algorithm="circulant",
 )
 model = fs.SEIRModel(beta=0.3)
-config = fs.EngineConfig(epsilon=0.03, tau_max=1.0)
+config = fs.EngineConfig(epsilon=0.03, tau_max=0.1)
 trajectory = (
     fs.Simulator(graph, model, device=device, seed=0, config=config)
     .seed_infection(100)
@@ -171,6 +171,11 @@ let the `tl.static_assert` in `_bernoulli_from_words` enforce it.
 - **Unseeded runs.** Without `seed=`, `Simulator` and the engine factories draw a fresh seed
   and report it as `.seed`; every unseeded run used to be the same seed-12345 trajectory.
   Pass `seed=` in tests and benchmarks. Engine classes constructed directly keep 12345.
+- **Renewal step cap.** The renewal default for `tau_max` is 0.1, the value behind the
+  recorded fidelity results; it was 1.0. Markovian models keep 1.0, so `EngineConfig.tau_max` is
+  `None` until the family is known; read the value in use from the engine. Default renewal
+  and ensemble trajectories differ from earlier versions: pass `tau_max=1.0` to reproduce
+  them. The acceptance harnesses pin 1.0, which keeps `results/acceptance/` comparable.
 - **Large-N initial conditions.** `seed_infection` draws seeds with `sample_distinct_nodes`,
   which keeps the historical `randperm(N)[:k]` for `N <= 2**22` and switches to O(k)
   rejection sampling above it. Initial conditions at or below ~4.19M nodes are therefore

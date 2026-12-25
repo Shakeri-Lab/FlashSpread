@@ -108,7 +108,7 @@ def __dir__() -> list[str]:
 # Recommended default configurations
 RENEWAL_DEFAULTS = {
     "epsilon": 0.03,        # Accuracy parameter
-    "tau_max": 1.0,         # Maximum time step
+    "tau_max": 0.1,         # Maximum time step, as in the recorded fidelity results
     "steps_per_launch": 50, # CUDA Graph batch size (for CUDAGraph variant)
 }
 
@@ -529,7 +529,7 @@ def create_ensemble_engine(
     max_prob: float = MARKOVIAN_DEFAULTS["max_prob"],
     theta: float = MARKOVIAN_DEFAULTS["theta"],
     tau_min: float = 1e-6,
-    tau_max: float = RENEWAL_DEFAULTS["tau_max"],
+    tau_max: float | None = None,
     nodes_per_program: int = 8,
     replicas_per_tile: int | None = None,
 ):
@@ -548,7 +548,8 @@ def create_ensemble_engine(
     validation read; it is not one monolithic kernel or a captured CUDA Graph.
 
     ``seed=None`` draws a fresh seed, so two ensembles can be pooled. Read it back
-    from the engine's ``seed`` property to repeat one.
+    from the engine's ``seed`` property to repeat one. ``tau_max=None`` uses the
+    default of the model's family, as in :class:`flashspread.EngineConfig`.
 
     The scalar :class:`flashspread.Simulator` intentionally does not dispatch
     here: its single-clock :class:`flashspread.Trajectory` contract is

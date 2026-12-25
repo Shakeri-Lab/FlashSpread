@@ -46,7 +46,7 @@ def main():
         precision="fp32",
         batch_steps=50,
         epsilon=0.03,
-        tau_max=1.0,
+        tau_max=0.1,
     )
     sim = fs.Simulator(
         graph,
