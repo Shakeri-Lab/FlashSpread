@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import torch
 
-from .core.graph import GraphCSR
+from .core.graph import GraphCSR, graph_from_edge_list
 from .core.network import (
     BarabasiAlbertGraph,
     FixedDegreeGraph,
@@ -31,15 +31,31 @@ def from_edges(
     num_nodes: int,
     *,
     weights: torch.Tensor | None = None,
+    symmetric: bool | None = None,
     device=None,
 ) -> GraphCSR:
-    """Build the canonical graph directly from ``[source, target]`` edges."""
+    """Build the canonical graph directly from ``[source, target]`` edges.
+
+    Infection passes from source to target only, so a contact that transmits both
+    ways needs an edge in each direction.
+
+    Args:
+        edge_index: ``[2, E]`` integer tensor of sources and targets.
+        num_nodes: Population size.
+        weights: Optional ``[E]`` transmission weights, 1 by default.
+        symmetric: ``True`` stores both directions of every edge. Repeated contacts
+            are merged, so the list may name a contact once, twice, or in both
+            directions. ``False`` uses the edges as given. ``None`` does too, but
+            warns if no edge has its reverse, which usually means a contact list
+            that names each contact once.
+        device: Target device; the edges' own by default.
+    """
     edge_index = torch.as_tensor(edge_index)
     target = resolve_device(device) if device is not None else edge_index.device
     edge_index = edge_index.to(target)
     if weights is not None:
         weights = torch.as_tensor(weights, device=target)
-    return GraphCSR(edge_index, num_nodes, weights=weights, incoming=True)
+    return graph_from_edge_list(edge_index, num_nodes, weights, symmetric)
 
 
 def from_csr(

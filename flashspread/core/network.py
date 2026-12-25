@@ -13,7 +13,7 @@ from typing import Tuple
 
 import torch
 
-from .graph import GraphCSR
+from .graph import GraphCSR, graph_from_edge_list
 
 
 # Keep the largest broadcast temporary below roughly 32 MiB (int64).  The
@@ -473,8 +473,14 @@ def load_graph(
     num_nodes: int | None = None,
     base: int = 0,
     device: str | torch.device = "cpu",
+    *,
+    symmetric: bool | None = None,
 ) -> GraphCSR:
-    """Load an edge-list file directly into canonical incoming CSR."""
+    """Load an edge-list file directly into canonical incoming CSR.
+
+    Pass ``symmetric=True`` if the file names each contact once; see
+    :func:`flashspread.from_edges`.
+    """
     edge_index, resolved_nodes, weights = load_edges(
         filepath,
         num_nodes=num_nodes,
@@ -482,7 +488,7 @@ def load_graph(
         device=device,
         return_weights=True,
     )
-    return GraphCSR(edge_index, resolved_nodes, weights=weights, incoming=True)
+    return graph_from_edge_list(edge_index, resolved_nodes, weights, symmetric)
 
 
 def save_edges_txt(

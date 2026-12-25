@@ -189,7 +189,10 @@ let the `tl.static_assert` in `_bernoulli_from_words` enforce it.
 - The default regular generator and the Barabasi-Albert, Watts-Strogatz, and geometric
   generators use NetworkX and require the `graph` extra.
 - Existing CSR should enter through `fs.from_csr(...)`; COO `[source, target]` input should
-  enter through `fs.from_edges(...)`. Neither constructor adds reciprocal edges.
+  enter through `fs.from_edges(...)`. Neither adds reciprocal edges by default. Use
+  `symmetric=True` for a list that names each contact once and `symmetric=False` for a
+  directed network; with neither, `from_edges` and `load_graph` warn if no sampled edge has
+  its reverse.
 - Use the circulant path for large deterministic performance workloads, and disclose its
   graph semantics in every benchmark report.
 

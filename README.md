@@ -203,15 +203,19 @@ after changing topology, weights, model parameters, or intervention policy.
 
 `GraphCSR` is the runtime graph contract. By default, rows are target nodes and columns
 are source nodes whose state or infectivity contributes to that target. Directed COO input
-therefore uses `[source, target]`; undirected input must contain both directions.
+therefore uses `[source, target]`, and a contact that transmits both ways needs both
+directions. Pass `symmetric=True` if a list names each contact once, as
+`networkx.Graph.edges()` and most edge-list files do. Without it, half of all transmission
+routes would be missing, so `from_edges` and `load_graph` warn when a list looks one-way.
+Pass `symmetric=False` for a network that really is directed.
 
 ```python
 import torch
 import flashspread as fs
 
-# COO: 0 -> 1 and 1 -> 0
-edge_index = torch.tensor([[0, 1], [1, 0]])
-graph_from_edges = fs.from_edges(edge_index, num_nodes=2)
+# COO: one contact between 0 and 1, stored as 0 -> 1 and 1 -> 0
+contacts = torch.tensor([[0], [1]])
+graph_from_edges = fs.from_edges(contacts, num_nodes=2, symmetric=True)
 
 # Incoming CSR: row 0 reads source 1; row 1 reads source 0
 row_ptr = torch.tensor([0, 1, 2], dtype=torch.int32)

@@ -530,3 +530,90 @@ def as_csr(graph, device: torch.device | str | None = None) -> GraphCSR:
     if not getattr(csr, "incoming", True):
         csr = csr.transpose()
     return csr if device is None else csr.to(device)
+
+
+def _no_edge_has_its_reverse(graph: GraphCSR, samples: int = 64) -> bool:
+    """Whether none of up to ``samples`` evenly spaced edges has its reverse.
+
+    Stops at the first edge that does, so a symmetric graph costs one lookup.
+    Self-loops say nothing about direction and are skipped.
+    """
+    count = min(samples, graph.num_edges)
+    if count == 0:
+        return False
+    positions = torch.arange(count, device=graph.device) * (graph.num_edges - 1)
+    positions //= max(count - 1, 1)
+    rows = torch.searchsorted(graph.row_ptr, positions.to(torch.int32), right=True) - 1
+    edges = [
+        (row, col)
+        for row, col in zip(rows.tolist(), graph.col_ind[positions].tolist())
+        if row != col
+    ]
+    for row, col in edges:
+        begin, end = graph.row_ptr[col : col + 2].tolist()
+        if bool((graph.col_ind[begin:end] == row).any()):
+            return False
+    return bool(edges)
+
+
+def _with_both_directions(graph: GraphCSR) -> GraphCSR:
+    """Return ``graph`` with every contact stored exactly once per direction."""
+    if graph.num_edges == 0:
+        return graph
+    source, target = graph.to_edge_index()
+    key = torch.minimum(source, target) * graph.num_nodes + torch.maximum(source, target)
+    order = torch.argsort(key)
+    key = key[order]
+    repeated = torch.zeros_like(key, dtype=torch.bool)
+    repeated[1:] = key[1:] == key[:-1]
+
+    weights = None
+    if graph.has_weights:
+        weights = graph.weights_storage[order]
+        conflict = repeated[1:] & (weights[1:] != weights[:-1])
+        if bool(conflict.any()):
+            first = int(conflict.nonzero()[0])
+            low, high = divmod(int(key[first]), graph.num_nodes)
+            raise ValueError(
+                "symmetric=True needs one weight per contact, but nodes "
+                f"{low} and {high} are listed with weights "
+                f"{float(weights[first]):g} and {float(weights[first + 1]):g}"
+            )
+        weights = weights[~repeated]
+    key = key[~repeated]
+    low = torch.div(key, graph.num_nodes, rounding_mode="floor")
+    high = key - low * graph.num_nodes
+    other = low != high  # a self-loop has no second direction
+    edge_index = torch.stack(
+        (torch.cat((low, high[other])), torch.cat((high, low[other])))
+    )
+    if weights is not None:
+        weights = torch.cat((weights, weights[other]))
+    return GraphCSR(edge_index, graph.num_nodes, weights=weights, incoming=True)
+
+
+def graph_from_edge_list(
+    edge_index: torch.Tensor,
+    num_nodes: int,
+    weights: torch.Tensor | None,
+    symmetric: bool | None,
+) -> GraphCSR:
+    """Build incoming CSR for the public edge-list constructors.
+
+    :func:`flashspread.from_edges` documents ``symmetric``. Call this directly from
+    a public function, so that the warning points at the user's line.
+    """
+    if symmetric is not None and not isinstance(symmetric, bool):
+        raise TypeError("symmetric must be True, False, or None")
+    graph = GraphCSR(edge_index, num_nodes, weights=weights, incoming=True)
+    if symmetric:
+        return _with_both_directions(graph)
+    if symmetric is None and _no_edge_has_its_reverse(graph):
+        warnings.warn(
+            "this edge list looks one-way, so infection can only pass from source to "
+            "target. If it names each contact once, pass symmetric=True; if the network "
+            "is directed, pass symmetric=False",
+            UserWarning,
+            stacklevel=3,
+        )
+    return graph
