@@ -415,7 +415,8 @@ and `-m "not gpu"` reports **395 passed, 2 skipped, 53 deselected** (Python 3.12
 PyTorch 2.16.0+cpu, Triton 3.9.0). Counts depend on the environment, so they are quoted
 with it.
 
-Every push and pull request runs Ruff and the CPU suite on Python 3.10-3.12
+Every push to `main`, every pull request, and a weekly schedule run Ruff and the CPU suite
+on Python 3.10-3.12
 ([`.github/workflows/ci.yml`](https://github.com/Shakeri-Lab/FlashSpread/blob/main/.github/workflows/ci.yml)),
 and publishing to PyPI reuses that workflow as a gate. GPU coverage is not reachable from
 CI: submit [`slurm/run_gpu_validation.sbatch`](https://github.com/Shakeri-Lab/FlashSpread/blob/main/slurm/run_gpu_validation.sbatch),
