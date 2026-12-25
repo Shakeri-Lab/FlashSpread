@@ -59,7 +59,9 @@ if _HAS_TRITON:
         """Numerically stable log-normal hazard in fp32 registers."""
         sqrt_2_over_pi: tl.constexpr = 0.7978845608028654
         sqrt_2: tl.constexpr = 1.4142135623730951
-        t = tl.maximum(age, 1e-10)
+        # Plain tl.maximum returns the *other* operand for a NaN, which would turn a
+        # NaN age into a zero hazard and hide it from the tau finalizer.
+        t = tl.maximum(age, 1e-10, propagate_nan=tl.PropagateNan.ALL)
         z = (tl.log(t) - mu) / (sigma * sqrt_2)
         return sqrt_2_over_pi / (t * sigma * _erfcx_approx(z))
 
