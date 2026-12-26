@@ -26,7 +26,7 @@ import math
 import numpy as np
 import torch
 
-from ..core.graph import as_csr
+from ..core.graph import GraphCSR, as_csr
 from ..core.host_rng import (
     FIXED_STEP_DOMAIN,
     INITIAL_CONDITION_DOMAIN,
@@ -49,12 +49,37 @@ from ..utils import (
 _MAX_STEPS = 1 << 18
 
 
-def default_time_step(median_latent_period: float) -> float:
-    """A quarter of the median latent period, rounded down to a power of two.
+def default_time_step(model, graph: GraphCSR) -> float:
+    """The step taken when none is given, rounded down to a power of two.
 
-    A power of two makes every step boundary exact in fp32.
+    It is the smallest of three times:
+
+    - a quarter of the median latent period;
+    - the median infectious period;
+    - the geometric mean of the median latent period and the average time between the
+      infections that one source causes while all its neighbors are susceptible. It
+      matters when transmission is much faster than the latent period.
+
+    It is never below 1/256 of the median latent period. A power of two makes every step
+    boundary exact in fp32.
     """
-    return 2.0 ** math.floor(math.log2(median_latent_period / 4.0))
+    latent, infectious = float(model.median_ei), float(model.median_ir)
+    contacts = float(
+        graph.weights_storage.sum(dtype=torch.float64)
+        if graph.has_weights
+        else graph.num_edges
+    )
+    connected = int((graph.row_ptr[1:] > graph.row_ptr[:-1]).sum())
+    infection_rate = float(model.beta) * contacts / max(1, connected)
+    if model.transmission_mode == "age_dependent":
+        # There, beta multiplies a hazard that integrates to one over a typical period.
+        infection_rate /= infectious
+
+    step = min(latent / 4.0, infectious)
+    if infection_rate > 0.0:
+        step = min(step, math.sqrt(latent / infection_rate))
+    # The margin keeps rounding from halving a step that is a power of two already.
+    return 2.0 ** math.floor(math.log2(max(step, latent / 256.0)) + 1e-6)
 
 
 def _holding_times(uniform, age, mu: float, sigma: float) -> torch.Tensor:
@@ -80,8 +105,8 @@ class RenewalEngineFixedStep:
         graph: a :class:`GraphCSR` or an object exposing one as ``csr``.
         model: the exact, unmodified built-in ``SEIRModel``.
         device: device to run on.
-        time_step: step length in the model's time unit. ``None`` takes a quarter of
-            the median latent period, rounded down to a power of two.
+        time_step: step length in the model's time unit. ``None`` takes
+            :func:`default_time_step`.
         seed: base seed of the engine's private random streams.
     """
 
@@ -103,9 +128,6 @@ class RenewalEngineFixedStep:
                 f"{type(self).__name__} requires the exact, unmodified built-in "
                 "SEIRModel; custom models need the adaptive reference engine"
             )
-        if time_step is None:
-            time_step = default_time_step(model.median_ei)
-        self._time_step = validate_fp32_control("time_step", time_step, positive=True)
         self.model = model
         model.prepare(torch.device(device))
         self._beta = validate_fp32_control(
@@ -121,6 +143,9 @@ class RenewalEngineFixedStep:
         self.num_nodes = self.graph.num_nodes
         if self.num_nodes <= 0:
             raise ValueError(f"{type(self).__name__} requires a non-empty graph")
+        if time_step is None:
+            time_step = default_time_step(model, self.graph)
+        self._time_step = validate_fp32_control("time_step", time_step, positive=True)
 
         def per_node() -> torch.Tensor:
             return torch.empty(self.num_nodes, device=self.device, dtype=torch.float32)

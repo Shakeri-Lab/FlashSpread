@@ -103,6 +103,10 @@ stepping stays the default until the CUDA path has been run and timed on a GPU.
 - The dose kernel finishes before the expose kernel starts, and no program reads what
   another program of the same launch writes.
 - `EngineConfig` rejects adaptive-only settings instead of ignoring them.
+- `default_time_step` is one day for the paper's model. A shorter infectious period, faster
+  transmission, or more contacts shorten it. Without that, the epidemic curve was off by up to
+  2.3% of the population at 64 times the paper's transmission rate. When changing the rule,
+  compare with a much finer step or exact simulation over a wide range of models and graphs.
 
 ### Ensembles
 

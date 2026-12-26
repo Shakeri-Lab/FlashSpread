@@ -195,8 +195,7 @@ class EngineConfig:
     The engine's ``tau_max`` attribute holds the value in use.
 
     ``stepping="fixed"`` advances the built-in SEIR model in equal steps of
-    ``time_step`` instead, by default a quarter of the median latent period rounded
-    down to a power of two. See
+    ``time_step`` instead; ``None`` derives the step from the model and the graph. See
     :class:`~flashspread.engines.renewal_fixed_step.RenewalEngineFixedStep`.
 
     ``batch_steps`` is the number of steps in one CUDA Graph replay: by default 50,

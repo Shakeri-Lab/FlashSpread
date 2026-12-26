@@ -126,8 +126,8 @@ trajectory = sim.run(until=50.0)
 Each node draws its latent period, its infectious period, and an infection threshold once.
 It is infected when the infectious dose received from its neighbors reaches the threshold.
 There are no hazards to follow, so the step can be long: by default a quarter of the median
-latent period, rounded down to a power of two, which is one day here. Set `time_step` to
-change it.
+latent period, or less if the infectious period is short or transmission is fast, rounded
+down to a power of two. That is one day here. Set `time_step` to change it.
 
 Apart from rounding, the step does not change which nodes are infected in the end, only
 when. For this model on a random degree-8 graph with 10,000 nodes, the mean number of
@@ -136,10 +136,11 @@ using 80 steps to day 80. Adaptive stepping with default settings takes about 1,
 and is off by up to about 0.8%, because it runs about 0.2 days late. With 100,000 nodes on
 four CPU cores, the two take 0.2 and 11 seconds.
 
-The error depends on the model: with four times the transmission rate, fixed steps are off
-by 0.3%. To check your own case, repeat it with the same `seed` and half the `time_step`.
-Both runs use the same random draws, so the difference between them is mostly the error of
-the longer step.
+The tests repeat five cases with an eightfold finer step, among them fast transmission,
+many contacts, and a short infectious period, and the epidemic curves move by less than 0.5%
+of the population. To check your own case, repeat it with the same `seed` and half the
+`time_step`. Both runs use the same random draws, so the difference between them is mostly
+the error of the longer step.
 
 Because event times are kept, you can count nodes at any past time:
 

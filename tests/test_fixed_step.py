@@ -220,10 +220,79 @@ def test_draws_follow_the_model_at_the_start_and_during_a_run():
     _assert_draws_follow_the_model(engine)
 
 
-def test_default_step_is_a_quarter_of_the_latent_period_or_less():
+# ---- default step ----------------------------------------------------------
+def _ring(degree: int = 8, n: int = 256):
+    return fs.regular_graph(n, degree=degree, algorithm="circulant", device="cpu").csr
+
+
+def test_default_step_follows_the_fastest_process():
+    def step(**overrides):
+        return default_time_step(_model(**overrides), _ring())
+
+    # A quarter of the latent period, rounded down to a power of two.
+    slow = dict(beta=1e-4, mean_ir=400.0, median_ir=300.0)
     for median, expected in ((4.0, 1.0), (4.1, 1.0), (3.9, 0.5), (0.8, 0.125), (100.0, 16.0)):
-        assert default_time_step(median) == expected
-    assert RenewalEngineFixedStep(_graph(_contacts(8)), _model()).time_step == 1.0
+        assert step(mean_ei=2 * median, median_ei=median, **slow) == expected
+    # The infectious period, if that is shorter.
+    long_latency = dict(beta=1e-4, mean_ei=50.0, median_ei=40.0)
+    assert step(mean_ir=4.0, median_ir=3.0, **long_latency) == 2.0
+    # Transmission, if that is fast, down to 1/256 of the latent period.
+    steps = [step(beta=beta) for beta in (0.0, 0.25, 1.0, 4.0, 16.0, 1e6)]
+    assert steps == [1.0, 1.0, 0.5, 0.25, 0.125, 1 / 64]
+    assert step(beta=1.0, transmission_mode="age_dependent") == 1.0
+    assert step(beta=10.0, transmission_mode="age_dependent") == 0.5
+    # The unit of time does not matter.
+    hours = dict(mean_ei=40.0, median_ei=32.0, mean_ir=60.0, median_ir=40.0)
+    assert step(beta=0.5, **hours) == 8 * step(beta=4.0)
+
+
+def test_default_step_counts_the_contacts_of_connected_nodes():
+    model, ring = _model(beta=1.0), _ring()
+    assert default_time_step(model, ring) == 0.5
+    # More contacts, or closer ones, are the same as faster transmission.
+    weak = _model(beta=0.25)
+    assert default_time_step(weak, ring) == 1.0
+    assert default_time_step(weak, _ring(degree=32)) == 0.5
+    assert default_time_step(weak, ring.with_weights(torch.full((256 * 8,), 4.0))) == 0.5
+    # Isolated nodes do not dilute them.
+    source, target = _ring(n=64).edge_index
+    sparse = fs.from_edges(torch.stack([source, target]), num_nodes=5_000, symmetric=False)
+    assert default_time_step(model, sparse) == 0.5
+    # 40 contacts of weight 0.1 give exactly one day, apart from rounding in fp32.
+    many = _ring(degree=40).with_weights(torch.full((256 * 40,), 0.1))
+    assert default_time_step(model, many) == 1.0
+
+
+@pytest.mark.parametrize(
+    ("degree", "overrides"),
+    [
+        (8, {}),
+        (8, {"beta": 4.0}),
+        (64, {}),
+        (8, dict(beta=1.5, mean_ei=24.0, median_ei=23.0, mean_ir=1.0, median_ir=0.9)),
+        (8, {"beta": 10.0, "transmission_mode": "age_dependent"}),
+    ],
+    ids=["moderate", "fast transmission", "many contacts", "short infectious", "age-dependent"],
+)
+def test_default_step_keeps_the_stepping_error_small(degree, overrides):
+    """An eightfold finer step hardly moves the epidemic, given the same draws."""
+    n, model = 2_000, _model(**overrides)
+    graph = fs.regular_graph(n, degree=degree, seed=0, device="cpu")
+    when = np.linspace(0.0, 8.0 * (model.mean_ei + model.mean_ir), 400)
+
+    def average_counts(time_step=None):
+        engine, counts = RenewalEngineFixedStep(graph, model, time_step=time_step, seed=1), []
+        for episode in range(4):
+            engine.reset(episode=episode)
+            engine.seed_infection(n // 50)
+            engine.simulate_until(when[-1])
+            counts.append(engine.counts_at(when).numpy())
+        return np.mean(counts, axis=0) / n, engine.time_step
+
+    default, time_step = average_counts()
+    finer, _ = average_counts(time_step / 8)
+    assert default[-1, 0] < 0.2  # most nodes were infected
+    assert np.abs(default - finer)[:, [0, 2]].max() < 0.0045
 
 
 # ---- engine behaviour ------------------------------------------------------
