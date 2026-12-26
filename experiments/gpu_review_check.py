@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Measure on a GPU what the December 2026 code review could only infer on a CPU.
 
-It changes nothing in the package. Five independent parts:
+Five independent parts:
 
   throughput  one engine, one setting, two degree-8 graphs: the circulant used by the
               published benchmarks and a random regular graph
@@ -9,7 +9,7 @@ It changes nothing in the package. Five independent parts:
               ``tau_max=0.1`` and for the former default of 1.0
   recording   where ``run(until=100)`` really stops and how it samples, with defaults
   nan         whether a NaN node age is detected or silently ignored
-  stepper     prototype of a fixed-step scheme (see ``FixedStepSEIR``): accuracy, and
+  stepper     ``EngineConfig(stepping="fixed")``: accuracy against the same exact runs, and
               wall time to day 80 against the default engine
 
 A failing part is reported and does not stop the others. Results are printed and written
@@ -53,11 +53,10 @@ def sync(device: torch.device) -> None:
         torch.cuda.synchronize(device)
 
 
-def random_regular(n: int, seed: int, device, copies: int = 1):
+def random_regular(n: int, seed: int, device):
     """Random degree-8 graph: the union of four random permutations and their inverses.
 
     About 30 self-loops or repeated edges are expected in total, whatever ``n`` is.
-    ``copies`` builds that many disjoint copies of the same graph.
     """
     rng = np.random.default_rng(seed)
     columns = []
@@ -67,9 +66,6 @@ def random_regular(n: int, seed: int, device, copies: int = 1):
         inverse[forward.long()] = torch.arange(n, dtype=torch.int32, device=device)
         columns += [forward, inverse]
     col = torch.stack(columns, dim=1)
-    if copies > 1:
-        shift = torch.arange(copies, dtype=torch.int32, device=device).view(-1, 1, 1) * n
-        col = (col.unsqueeze(0) + shift).reshape(-1, DEGREE)
     row = torch.arange(0, col.numel() + 1, DEGREE, dtype=torch.int32, device=device)
     return fs.from_csr(row, col.reshape(-1).contiguous())
 
@@ -91,67 +87,6 @@ def against_exact(values: dict) -> dict:
         out[f"d_{name}"] = round(float(x.mean() - exact), 4)
         out[f"se_{name}"] = round(float(np.hypot(x.std(ddof=1) / math.sqrt(len(x)), exact_se)), 4)
     return out
-
-
-class FixedStepSEIR:
-    """Prototype: exact holding times, exposure to realised infectious time, fixed step.
-
-    A holding time is drawn once, when a node enters E or I, and stored as the absolute time
-    of its next transition. Each step first settles those transitions, which do not depend
-    on neighbours, then exposes every susceptible node to the time each in-neighbour was
-    actually infectious within the step. There is no hazard evaluation and no adaptive
-    step. The remaining error is that a node infected in a step cannot infect others in the
-    same step, so the step must be shorter than the latent period. Constant transmission only.
-    """
-
-    def __init__(self, graph, model, device, seed: int = 0):
-        self.graph, self.n, self.device = graph, graph.num_nodes, device
-        self.rng = torch.Generator(device=device).manual_seed(seed)
-        self.beta = float(model.beta)
-        self.ei = (math.log(model.median_ei), math.sqrt(2 * math.log(model.mean_ei / model.median_ei)))
-        self.ir = (math.log(model.median_ir), math.sqrt(2 * math.log(model.mean_ir / model.median_ir)))
-        self.state = torch.zeros(self.n, dtype=torch.int32, device=device)
-        self.next_time = torch.full((self.n,), math.inf, device=device)
-        self.normal = torch.empty(self.n, device=device)
-        self.uniform = torch.empty(self.n, device=device)
-        self.time = 0.0
-        if device.type == "cuda":
-            from flashspread.core.flash_neighbor import FlashNeighborInfectivity
-
-            self.gather = FlashNeighborInfectivity(graph).compute_influence
-        else:
-            from flashspread.core.reference import reference_influence_infectivity_csr
-
-            self.gather = lambda payload: reference_influence_infectivity_csr(graph, payload)
-
-    def expose(self, nodes: torch.Tensor) -> None:
-        z = torch.randn(nodes.numel(), device=self.device, generator=self.rng)
-        self.state[nodes] = 1
-        self.next_time[nodes] = self.time + torch.exp(self.ei[0] + self.ei[1] * z)
-
-    def step(self, tau: float) -> None:
-        start, stop = self.time, self.time + tau
-        self.normal.normal_(generator=self.rng)
-        self.uniform.uniform_(generator=self.rng)
-        # Nodal transitions. ``begin`` is when a node's infectious time starts in this step.
-        becomes_i = (self.state == 1) & (self.next_time < stop)
-        begin = torch.where(becomes_i, self.next_time, start)
-        recovery = self.next_time + torch.exp(self.ir[0] + self.ir[1] * self.normal)
-        self.next_time = torch.where(becomes_i, recovery, self.next_time)
-        infectious = becomes_i | (self.state == 2)
-        recovers = infectious & (self.next_time < stop)
-        end = torch.where(recovers, self.next_time, stop)
-        exposure = self.gather(torch.where(infectious, end - begin, 0.0))
-        # Infection. A node cannot be in both draws, so each random array is used once per node.
-        probability = -torch.expm1(-self.beta * exposure)
-        infected = (self.state == 0) & (self.uniform < probability)
-        moment = start + tau * self.uniform / probability.clamp_min(1e-30)
-        latent = moment + torch.exp(self.ei[0] + self.ei[1] * self.normal)
-        self.next_time = torch.where(infected, latent, self.next_time)
-        self.state = torch.where(
-            infected, 1, torch.where(recovers, 3, torch.where(infectious, 2, self.state))
-        ).to(torch.int32)
-        self.time = stop
 
 
 def part_throughput(device, quick):
@@ -234,68 +169,41 @@ def part_nan(device, quick):
 
 
 def part_stepper(device, quick):
-    model = fs.SEIRModel(**MODEL)
-    n, runs, tau = 10_000, 8 if quick else 64, 0.5
-    # Accuracy: all replicates as disjoint copies of one graph, advanced together.
-    stepper = FixedStepSEIR(random_regular(n, 0, device, copies=runs), model, device, seed=3)
-    rng = np.random.default_rng(9)
-    seeds = np.concatenate([r * n + rng.choice(n, 100, replace=False) for r in range(runs)])
-    stepper.expose(torch.from_numpy(seeds).to(device))
-    offset = torch.arange(runs, device=device).repeat_interleave(n) * 4
-    times, counts = [0.0], []
-    while True:
-        counts.append(torch.bincount(stepper.state + offset, minlength=4 * runs).view(runs, 4).cpu().numpy())
-        if stepper.time >= 80.0:
-            break
-        stepper.step(tau)
-        times.append(stepper.time)
-    fractions = np.array(counts).transpose(1, 0, 2) / n
+    model, config = fs.SEIRModel(**MODEL), fs.EngineConfig(stepping="fixed")
+    n, runs = 10_000, 8 if quick else 200
+    sim = fs.Simulator(random_regular(n, 0, device), model, device=device, seed=3, config=config)
     grid = np.arange(0.0, 80.0, 0.1)
-    fine = np.stack([[np.interp(grid, times, run[:, k]) for k in range(4)] for run in fractions])
-    values = observables(fine[:, 2], 1.0 - fine[:, 0], grid)
-    result = {"accuracy": {"tau": tau, "runs": runs, "steps": len(times) - 1, **against_exact(values)}}
+    fractions = []
+    for run in range(runs):
+        sim.reset(episode=run).seed_infection(100)
+        sim.engine.simulate_until(80.0)
+        fractions.append(sim.engine.counts_at(grid).cpu().numpy() / n)
+    fractions = np.array(fractions)
+    values = observables(fractions[:, :, 2], 1.0 - fractions[:, :, 0], grid)
+    accuracy = {"time_step": sim.engine.time_step, "runs": runs, "steps": sim.engine.total_steps,
+                **against_exact(values)}
+    sizes = (20_000,) if quick else (10_000, 1_000_000, 10_000_000)
+    return {"accuracy": accuracy, "time_to_day_80": [time_to_day_80(device, n, quick) for n in sizes]}
 
-    result["time_to_day_80"] = [
-        time_to_day_80(device, size, tau, attempts=2 if quick else 4)
-        for size in ((20_000,) if quick else (1_000_000, 10_000_000))
-    ]
-    return result
 
-
-def time_to_day_80(device, n, tau, attempts):
-    """Wall time for a whole epidemic on one random graph, both from 1% exposed.
-
-    The prototype is plain PyTorch, one kernel per operation, so its time is an upper bound
-    on what a fused version would need. The first attempt includes compilation and is dropped.
-    """
-    model = fs.SEIRModel(**MODEL)
-    graph = random_regular(n, 1, device)
-    sim = fs.Simulator(graph, model, device=device, seed=0)
-    default, fixed, steps = [], [], round(80.0 / tau)
-    for attempt in range(attempts):
-        sim.reset(episode=attempt).seed_infection(n // 100)
-        sync(device)
-        began = time.perf_counter()
-        trajectory = sim.run(until=80.0)
-        sync(device)
-        default.append(time.perf_counter() - began)
-
-        stepper = FixedStepSEIR(graph, model, device, seed=attempt)
-        stepper.expose(torch.randperm(n, device=device)[: n // 100])
-        peak = 0
-        sync(device)
-        began = time.perf_counter()
-        for index in range(steps):
-            stepper.step(tau)
-            if index % 2:  # record daily, as the default run does
-                peak = max(peak, int((stepper.state == 2).sum()))
-        sync(device)
-        fixed.append(time.perf_counter() - began)
-    default_s, fixed_s = float(np.median(default[1:])), float(np.median(fixed[1:]))
-    return {"nodes": n, "default_steps": int(sim.engine.total_steps), "fixed_steps": steps,
-            "default_s": round(default_s, 4), "fixed_s": round(fixed_s, 4),
-            "speedup": round(default_s / fixed_s, 2),
-            "default_peak": round(trajectory.peak_infected / n, 4), "fixed_peak": round(peak / n, 4)}
+def time_to_day_80(device, n, quick):
+    """Wall time of ``run(until=80)`` from 1% exposed on one random graph, per kind of step."""
+    graph, model, row = random_regular(n, 1, device), fs.SEIRModel(**MODEL), {"nodes": n}
+    for stepping in ("adaptive", "fixed"):
+        sim = fs.Simulator(graph, model, device=device, seed=0, config=fs.EngineConfig(stepping=stepping))
+        seconds = []
+        for attempt in range(2 if quick else 4):  # the first also warms up
+            sim.reset(episode=attempt).seed_infection(n // 100)
+            sync(device)
+            began = time.perf_counter()
+            trajectory = sim.run(until=80.0)
+            sync(device)
+            seconds.append(time.perf_counter() - began)
+        row[stepping] = {"steps": int(sim.engine.total_steps), "s": round(float(np.median(seconds[1:])), 5),
+                         "peak": round(trajectory.peak_infected / n, 4)}
+        del sim
+    row["speedup"] = round(row["adaptive"]["s"] / row["fixed"]["s"], 1)
+    return row
 
 
 PARTS = {"throughput": part_throughput, "lag": part_lag, "recording": part_recording,
