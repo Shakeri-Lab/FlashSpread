@@ -87,6 +87,23 @@ scalar path. Subclasses, shadowed hooks, and custom renewal protocols use refere
 execution under automatic dispatch; forcing `backend="fused"` for them must fail rather
 than silently replace their semantics.
 
+### Renewal SEIR with fixed steps
+
+`EngineConfig(stepping="fixed")` is an opt-in for the exact built-in `SEIRModel`. Adaptive
+stepping stays the default until the CUDA path has been run and timed on a GPU.
+`renewal_fixed_step.py` states the scheme. Keep these properties, which the tests pin:
+
+- All randomness is drawn in `_draw_future`, when a run starts or its state changes. Steps
+  and kernels are deterministic, so two time steps with one seed can be compared directly.
+- No dose is lost between steps, so apart from rounding the set of nodes ever infected does
+  not depend on the step. Compare event times node by node with an exact solution, not only
+  averages.
+- The three event-time arrays are the state. `state`, `age`, and all counts are derived from
+  them, and `Simulator.run` samples them afterwards through `counts_at`.
+- The dose kernel finishes before the expose kernel starts, and no program reads what
+  another program of the same launch writes.
+- `EngineConfig` rejects adaptive-only settings instead of ignoring them.
+
 ### Ensembles
 
 Ensemble state, age, and rates are node-major `[N, R]`; `tau` and `current_time` are `[R]`.
@@ -105,7 +122,9 @@ per-replica reductions, and a tiled transition phase.
   next even value. Read `sim.steps_per_launch` for the effective window.
 - `run(until=T)` stops at the first completed internal step or replay window at or beyond
   `T`; `trajectory.times[-1]` is the actual end time. Recording is sampled at completed
-  steps/windows, not interpolated or backfilled.
+  steps/windows, not interpolated or backfilled. Fixed steps differ: the run ends at the
+  first step at or beyond `T`, and samples are exact.
+- `EngineConfig.batch_steps` is `None` until resolved: 50 adaptive steps, or 10 fixed ones.
 - `compact=True` requires fused CUDA Graph execution with thread traversal. If traversal is
   `auto`, configuration resolution selects thread. Do not force thread compaction on
   hub-heavy graphs without measuring it against auto/merge.
@@ -213,9 +232,9 @@ ruff check flashspread tests examples \
 
 For GPU tests, install `.[dev,gpu]` and run `python -m pytest -m gpu`, or submit
 `slurm/run_gpu_validation.sbatch`, which runs the whole `gpu` selection and writes a JSON
-report to shared storage. The latest complete local run collects **450 tests**: the full
-invocation reports **395 passed, 55 skipped**, and `-m "not gpu"` (what CI runs) reports
-**395 passed, 2 skipped, 53 deselected**. Measured on Python 3.12.3, PyTorch 2.16.0+cpu,
+report to shared storage. The latest complete local run collects **485 tests**: the full
+invocation reports **425 passed, 60 skipped**, and `-m "not gpu"` (what CI runs) reports
+**425 passed, 2 skipped, 58 deselected**. Measured on Python 3.12.3, PyTorch 2.16.0+cpu,
 Triton 3.9.0. Quote the environment whenever you quote the counts — the skip total moves
 with Triton and CUDA availability, so a bare number goes stale silently.
 
@@ -278,6 +297,7 @@ flashspread/
 │   ├── markovian.py            # CPU/CUDA SIS/SIR execution
 │   ├── renewal.py              # renewal reference variants
 │   ├── renewal_fused.py        # fused scalar CUDA execution
+│   ├── renewal_fixed_step.py   # fixed-step SEIR, PyTorch and CUDA
 │   └── ensemble.py             # reference/tiled shared-graph ensembles
 ├── models/                     # SIS, SIR, SEIR, and hazard functions
 └── core/
@@ -285,6 +305,7 @@ flashspread/
     ├── flash_neighbor.py       # CSR influence kernels
     ├── flash_markovian.py      # Markovian Triton kernels
     ├── flash_renewal_kernel.py # fused renewal kernels/finalizer
+    ├── flash_fixed_step_kernel.py # fixed-step dose and exposure kernels
     ├── flash_ensemble*.py      # tiled ensemble kernels
     └── host_rng.py             # seed normalization and host streams
 

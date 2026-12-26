@@ -125,8 +125,10 @@ def reference_influence_infectivity_csr(
             f"infectivity must have shape [{graph_csr.num_nodes}], "
             f"got {tuple(infectivity.shape)}"
         )
+    if graph_csr.num_edges == 0:  # segment_reduce rejects empty data in PyTorch 2.0
+        return torch.zeros_like(infectivity, dtype=torch.float32)
     degrees = (graph_csr.row_ptr[1:] - graph_csr.row_ptr[:-1]).to(torch.int64)
-    contributions = infectivity[graph_csr.col_ind.to(torch.int64)].to(torch.float32)
+    contributions = infectivity.index_select(0, graph_csr.col_ind).to(torch.float32)
     if graph_csr.has_weights:
         contributions = contributions * graph_csr.weights_storage.to(torch.float32)
     return torch.segment_reduce(contributions, reduce="sum", lengths=degrees)

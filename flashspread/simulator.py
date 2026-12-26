@@ -26,6 +26,8 @@ Example:
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from .config import EngineConfig
@@ -319,10 +321,11 @@ class Simulator:
     def steps_per_launch(self) -> int:
         """Internal simulation steps advanced per :meth:`step` call.
 
-        1 for eager engines; the CUDA-Graph batch size (default 50) for batched
-        ones. This is the granularity at which ``run(until=...)`` can stop, and
-        it is the *effective* window: the fused engine rounds an odd request up
-        to the next even number, so this may exceed what you asked for.
+        1 for eager engines; the CUDA-Graph batch size for batched ones (default
+        50, or 10 fixed steps). With adaptive steps this is the granularity at
+        which ``run(until=...)`` can stop, and it is the *effective* window: the
+        fused engine rounds an odd request up to the next even number, so this
+        may exceed what you asked for.
         """
         return int(getattr(self._engine, "steps_per_launch", 1))
 
@@ -353,6 +356,10 @@ class Simulator:
            1 silently gives you 2. Read :attr:`steps_per_launch` back to see the
            window you actually got.
 
+        With ``EngineConfig(stepping="fixed")`` the run ends at the first step at or
+        past ``until``, batched or not. Samples are exact multiples of
+        ``record_every`` after the start, because the engine keeps event times.
+
         Returns:
             A :class:`~flashspread.Trajectory`.
         """
@@ -375,6 +382,24 @@ class Simulator:
         susceptible = validate_compartment(
             getattr(self.model, "susceptible", 0), len(names)
         )
+        sample = (
+            self._sample_afterwards
+            if hasattr(self._engine, "counts_at")
+            else self._sample_between_steps
+        )
+        times, counts = sample(until, record_every)
+
+        return Trajectory(
+            times=np.asarray(times, dtype=float),
+            counts=np.vstack(counts).astype(np.int64),
+            state_names=names,
+            inducer_states=inducers,
+            num_nodes=self.num_nodes,
+            susceptible_state=susceptible,
+        )
+
+    def _sample_between_steps(self, until: float, record_every: float):
+        """Step to ``until``, counting the nodes whenever a sample is due."""
         times: list[float] = []
         rows: list[np.ndarray] = []
 
@@ -400,15 +425,17 @@ class Simulator:
 
         if times[-1] != self.current_time:
             record()                               # final state
+        return times, rows
 
-        return Trajectory(
-            times=np.asarray(times, dtype=float),
-            counts=np.vstack(rows).astype(np.int64),
-            state_names=names,
-            inducer_states=inducers,
-            num_nodes=self.num_nodes,
-            susceptible_state=susceptible,
-        )
+    def _sample_afterwards(self, until: float, record_every: float):
+        """Advance to ``until``, then count from the engine's stored event times."""
+        start = self.current_time
+        self._engine.simulate_until(until)
+        end = self.current_time
+        self._has_stepped = self._has_stepped or end > start
+        samples = max(0, math.ceil((end - start) / record_every - 1e-9))
+        times = np.append(start + record_every * np.arange(samples), end)
+        return times, self._engine.counts_at(times).cpu().numpy()
 
     def __repr__(self) -> str:
         kind = "markovian" if is_markovian(self.model) else "renewal"

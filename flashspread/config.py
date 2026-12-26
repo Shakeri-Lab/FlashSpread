@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 import operator
 from typing import Literal
 
@@ -14,7 +14,8 @@ Execution = Literal["auto", "eager", "cuda_graph"]
 Traversal = Literal["auto", "thread", "warp", "merge"]
 Transmission = Literal["model", "constant", "age_dependent"]
 Precision = Literal["fp32", "bf16_weights", "mixed"]
-_EngineFamily = Literal["markovian", "renewal"]
+Stepping = Literal["adaptive", "fixed"]
+_EngineFamily = Literal["markovian", "renewal", "fixed_step"]
 
 
 def supports_fused_renewal(model) -> bool:
@@ -192,6 +193,14 @@ class EngineConfig:
     ``tau_max`` caps one internal step, in the model's time unit. ``None`` uses the
     default of the model's family: 0.1 for renewal models, 1.0 for Markovian ones.
     The engine's ``tau_max`` attribute holds the value in use.
+
+    ``stepping="fixed"`` advances the built-in SEIR model in equal steps of
+    ``time_step`` instead, by default a quarter of the median latent period rounded
+    down to a power of two. See
+    :class:`~flashspread.engines.renewal_fixed_step.RenewalEngineFixedStep`.
+
+    ``batch_steps`` is the number of steps in one CUDA Graph replay: by default 50,
+    or 10 of the much longer fixed steps.
     """
 
     backend: Backend = "auto"
@@ -200,7 +209,7 @@ class EngineConfig:
     transmission: Transmission = "model"
     precision: Precision = "fp32"
     compact: bool = False
-    batch_steps: int = 50
+    batch_steps: int | None = None
     epsilon: float = 0.03
     tau_max: float | None = None
     max_prob: float = 0.1
@@ -209,6 +218,8 @@ class EngineConfig:
     nodes_per_block: int = 8
     lanes_per_node: int = 32
     edges_per_merge_block: int = 1024
+    stepping: Stepping = "adaptive"
+    time_step: float | None = None
 
     def __post_init__(self) -> None:
         choices = {
@@ -223,6 +234,7 @@ class EngineConfig:
                 self.precision,
                 {"fp32", "bf16_weights", "mixed"},
             ),
+            "stepping": (self.stepping, {"adaptive", "fixed"}),
         }
         for name, (value, allowed) in choices.items():
             if not isinstance(value, str):
@@ -241,6 +253,8 @@ class EngineConfig:
             "edges_per_merge_block",
         ):
             value = getattr(self, name)
+            if name == "batch_steps" and value is None:
+                continue
             if isinstance(value, bool):
                 raise TypeError(f"{name} must be an integer, not bool")
             try:
@@ -248,7 +262,7 @@ class EngineConfig:
             except TypeError as exc:
                 raise TypeError(f"{name} must be an integer") from exc
 
-        if integer_fields["batch_steps"] <= 0:
+        if integer_fields.get("batch_steps", 1) <= 0:
             raise ValueError("batch_steps must be positive")
 
         for name in ("epsilon", "max_prob", "theta", "tau_min"):
@@ -274,6 +288,30 @@ class EngineConfig:
             raise ValueError("lanes_per_node must be <= 32")
         if integer_fields["nodes_per_block"] * integer_fields["lanes_per_node"] > 1024:
             raise ValueError("nodes_per_block * lanes_per_node must be <= 1024")
+        self._validate_stepping()
+
+    def _validate_stepping(self) -> None:
+        """Reject options that the chosen kind of step would silently ignore."""
+        if self.stepping == "adaptive":
+            if self.time_step is not None:
+                raise ValueError("time_step requires stepping='fixed'")
+            return
+        if self.time_step is not None:
+            validate_fp32_control("time_step", self.time_step, positive=True)
+        if self.traversal == "merge":
+            raise ValueError("traversal='merge' is not available with stepping='fixed'")
+        shared = {
+            "backend",
+            "execution",
+            "traversal",
+            "transmission",
+            "batch_steps",
+            "stepping",
+            "time_step",
+        }
+        for field in fields(self):
+            if field.name not in shared and getattr(self, field.name) != field.default:
+                raise ValueError(f"{field.name} has no effect with stepping='fixed'")
 
     def _resolve_plan(
         self,
@@ -284,6 +322,11 @@ class EngineConfig:
         seed: int = 12345,
     ) -> _ResolvedEnginePlan:
         """Resolve declarative policy once into a typed construction plan."""
+        fixed = self.stepping == "fixed"
+        if fixed and (markovian or not supports_fused_renewal(model)):
+            raise TypeError(
+                "stepping='fixed' requires the exact, unmodified built-in SEIRModel"
+            )
         backend = self.backend
         if backend == "auto":
             backend = (
@@ -336,6 +379,9 @@ class EngineConfig:
             raise ValueError("precision='mixed' requires the fused backend")
         if not markovian and backend != "fused" and traversal != "auto":
             raise ValueError("traversal is only configurable for the fused backend")
+        batch_steps = self.batch_steps
+        if batch_steps is None:
+            batch_steps = 10 if fixed else 50
 
         if markovian:
             return _ResolvedEnginePlan(
@@ -344,7 +390,7 @@ class EngineConfig:
                 seed=seed,
                 options={
                     "use_cuda_graph": execution == "cuda_graph",
-                    "steps_per_launch": self.batch_steps,
+                    "steps_per_launch": batch_steps,
                     "max_prob": self.max_prob,
                     "theta": self.theta,
                     "tau_min": self.tau_min,
@@ -355,6 +401,24 @@ class EngineConfig:
         transmission = self.transmission
         if transmission == "model":
             transmission = getattr(model, "transmission_mode", "constant")
+        if fixed:
+            if execution == "cuda_graph" and backend != "fused":
+                raise ValueError(
+                    "stepping='fixed' requires the fused backend for CUDA-Graph execution"
+                )
+            return _ResolvedEnginePlan(
+                family="fixed_step",
+                device=device,
+                seed=seed,
+                options={
+                    "use_fused": backend == "fused",
+                    "use_cuda_graph": execution == "cuda_graph",
+                    "transmission_mode": transmission,
+                    "csr_strategy": traversal,
+                    "steps_per_launch": batch_steps,
+                    "time_step": self.time_step,
+                },
+            )
         nonmark_edges = backend == "fused" or transmission == "age_dependent"
         return _ResolvedEnginePlan(
             family="renewal",
@@ -369,7 +433,7 @@ class EngineConfig:
                 "use_mixed_precision": self.precision == "mixed",
                 "use_active_compaction": self.compact,
                 "csr_strategy": traversal,
-                "steps_per_launch": self.batch_steps,
+                "steps_per_launch": batch_steps,
                 "epsilon": self.epsilon,
                 "tau_max": tau_max,
                 "nodes_per_block": self.nodes_per_block,
@@ -380,6 +444,11 @@ class EngineConfig:
 
     def resolve(self, device: _DeviceLike, *, markovian: bool, model) -> dict:
         """Translate declarative choices into legacy factory arguments."""
+        if self.stepping == "fixed":
+            raise ValueError(
+                "stepping='fixed' has no legacy factory arguments; pass this config "
+                "to Simulator or create_engine"
+            )
         return self._resolve_plan(
             device,
             markovian=markovian,

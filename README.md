@@ -14,6 +14,9 @@ with independent trajectories.
 - **Current-rate renewal execution.** Susceptible CSR traversal, log-normal hazard
   evaluation, and compact rate-bound partials are fused; device reductions and a
   finalizer select the current step's `tau`, then a transition kernel samples events.
+- **Optional fixed steps.** `EngineConfig(stepping="fixed")` runs the built-in SEIR model
+  in equal steps, by default up to a quarter of its median latent period, and keeps the
+  event times of every node.
 - **Degree-aware sparse traversal.** Fused renewal execution supports thread, warp, and
   edge-merge CSR strategies with automatic selection for uniform and hub-heavy graphs.
 - **Memoryless propagation without stale rates.** Built-in SIS/SIR execution performs
@@ -110,6 +113,46 @@ print(trajectory["I"])
 `mean > median > 0`. Set `transmission_mode="age_dependent"` to scale infectious-source
 shedding by the source node's current I-to-R hazard.
 
+### Fixed time steps for SEIR
+
+The built-in SEIR model can also run in equal time steps. With the graph and model above:
+
+```python
+config = fs.EngineConfig(stepping="fixed")
+sim = fs.Simulator(graph, model, seed=0, config=config).seed_infection(100)
+trajectory = sim.run(until=50.0)
+```
+
+Each node draws its latent period, its infectious period, and an infection threshold once.
+It is infected when the infectious dose received from its neighbors reaches the threshold.
+There are no hazards to follow, so the step can be long: by default a quarter of the median
+latent period, rounded down to a power of two, which is one day here. Set `time_step` to
+change it.
+
+Apart from rounding, the step does not change which nodes are infected in the end, only
+when. For this model on a random degree-8 graph with 10,000 nodes, the mean number of
+infectious nodes stays within 0.1% of the population of an exact event-driven simulation,
+using 80 steps to day 80. Adaptive stepping with default settings takes about 1,600 steps
+and is off by up to about 0.8%, because it runs about 0.2 days late. With 100,000 nodes on
+four CPU cores, the two take 0.2 and 11 seconds.
+
+The error depends on the model: with four times the transmission rate, fixed steps are off
+by 0.3%. To check your own case, repeat it with the same `seed` and half the `time_step`.
+Both runs use the same random draws, so the difference between them is mostly the error of
+the longer step.
+
+Because event times are kept, you can count nodes at any past time:
+
+```python
+engine = sim.engine
+engine.infected_at          # when each node was infected; also infectious_at, recovered_at
+engine.counts_at([0.5, 12.25])                           # S, E, I, R at these times
+```
+
+This is not the default yet. The CUDA kernels reproduce the PyTorch engine in Triton's
+interpreter, but they have not been run or timed on a GPU. To do both, use
+`python experiments/gpu_review_check.py --parts stepper`.
+
 ### Markovian SIS and SIR
 
 SIS and SIR also run on CPU or CUDA. Automatic Markovian dispatch is eager to preserve
@@ -173,11 +216,16 @@ config = fs.EngineConfig(
     transmission="model",   # model | constant | age_dependent
     precision="fp32",       # fp32 | bf16_weights | mixed
     compact=False,
-    batch_steps=50,
+    batch_steps=None,       # steps per CUDA Graph replay: 50, or 10 fixed ones
     epsilon=0.03,
     tau_max=None,            # 0.1 for renewal models, 1.0 for Markovian ones
+    stepping="adaptive",    # adaptive | fixed (built-in SEIR only)
+    time_step=None,          # fixed steps only; None derives it from the latent period
 )
 ```
+
+Settings that only affect adaptive steps, such as `epsilon` and `tau_max`, are rejected with
+`stepping="fixed"`.
 
 The default policy is:
 
@@ -187,6 +235,7 @@ The default policy is:
 | SIS or SIR, CUDA | eager CUDA/Triton Markovian engine |
 | exact built-in SEIR, CPU | eager PyTorch renewal reference |
 | exact built-in SEIR, CUDA | fused renewal CUDA Graph |
+| exact built-in SEIR with fixed steps | PyTorch on CPU, CUDA Graph on CUDA |
 | custom or modified renewal model | reference backend preserving model hooks |
 
 Legacy `Simulator` engine keywords remain supported, but a call must use either
@@ -266,6 +315,22 @@ CUDA Graph execution replays this sequence for a fixed batch of internal steps. 
 rates remain materialized for inspection; the implementation does not claim that the
 whole simulation step is one monolithic kernel.
 
+### Renewal family with fixed steps
+
+Random numbers are drawn when a run starts or its state is set, never inside a step. On
+CUDA, one step launches two kernels:
+
+1. Write the dose each node has put out by the start of the step, by one third and two
+   thirds of it, and by its end. The dose is `beta` times the node's infectious time so far
+   or, for age-dependent transmission, `beta` times its cumulative I-to-R hazard.
+2. Sum these four doses over the incoming edges of each susceptible node. If the sum reaches
+   the node's threshold by the end of the step, interpolate the infection time and store the
+   times of all three transitions.
+
+A node infected in one step is a source from the next, including the dose it has put out by
+then. No transmission is lost, and the timing error falls roughly with the square of the
+step.
+
 ### Ensemble family
 
 Ensembles share incoming CSR metadata but retain independent state, age, adaptive time,
@@ -276,7 +341,7 @@ and transition hooks.
 
 ## Numerical semantics
 
-FlashSpread uses adaptive Bernoulli tau-leaping, which is an approximation to the
+By default, FlashSpread uses adaptive Bernoulli tau-leaping, an approximation to the
 continuous-time process. `epsilon` controls the renewal per-step hazard scale;
 `max_prob` and `theta` control Markovian adaptation; `tau_max` caps one internal leap.
 Validate tolerance sensitivity and agreement with an exact reference for the model and
@@ -292,7 +357,8 @@ beyond the requested horizon. `trajectory.times[-1]` is the actual end time. Eag
 execution gives one-step granularity; smaller `batch_steps` gives tighter batched
 granularity. The fused scalar CUDA Graph engine double-buffers and rounds an odd requested
 batch size up to the next even value; inspect `sim.steps_per_launch` for the effective
-window.
+window. With fixed steps, a run always ends at the first step at or beyond the horizon, and
+samples are exact multiples of `record_every`.
 
 Without `seed=`, each simulation or ensemble draws a fresh seed, so unseeded replicates are
 independent. Read it back from `sim.seed` or `engine.seed` to repeat a run. Seeds control
@@ -410,8 +476,8 @@ ruff check flashspread tests \
 ```
 
 CUDA/Triton tests skip automatically when a GPU is unavailable. The suite collects
-**450 tests**; on a CPU-only host the full invocation reports **395 passed, 55 skipped**,
-and `-m "not gpu"` reports **395 passed, 2 skipped, 53 deselected** (Python 3.12.3,
+**485 tests**; on a CPU-only host the full invocation reports **425 passed, 60 skipped**,
+and `-m "not gpu"` reports **425 passed, 2 skipped, 58 deselected** (Python 3.12.3,
 PyTorch 2.16.0+cpu, Triton 3.9.0). Counts depend on the environment, so they are quoted
 with it.
 

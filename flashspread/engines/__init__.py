@@ -65,6 +65,14 @@ _LAZY_EXPORTS = {
         "flashspread.engines.renewal_fused",
         "RenewalEngineFusedCUDAGraph",
     ),
+    "RenewalEngineFixedStep": (
+        "flashspread.engines.renewal_fixed_step",
+        "RenewalEngineFixedStep",
+    ),
+    "RenewalEngineFixedStepFused": (
+        "flashspread.engines.renewal_fixed_step",
+        "RenewalEngineFixedStepFused",
+    ),
     "RenewalEngineTunable": (
         "flashspread.engines.renewal_tunable",
         "RenewalEngineTunable",
@@ -206,8 +214,26 @@ def _validate_engine_plan(plan: _ResolvedEnginePlan, model) -> _ResolvedEnginePl
     return replace(plan, options=options)
 
 
+def _create_fixed_step(graph, model, plan: _ResolvedEnginePlan):
+    """Construct a fixed-step engine from a plan resolved by ``EngineConfig``."""
+    module = importlib.import_module("flashspread.engines.renewal_fixed_step")
+    options = plan.factory_kwargs()
+    model = copy.copy(model)
+    model.transmission_mode = options.pop("transmission_mode")
+    common = {
+        "device": plan.device,
+        "seed": plan.seed,
+        "time_step": options.pop("time_step"),
+    }
+    if options.pop("use_fused"):
+        return module.RenewalEngineFixedStepFused(graph, model, **common, **options)
+    return module.RenewalEngineFixedStep(graph, model, **common)
+
+
 def _create_from_plan(graph, model, plan: _ResolvedEnginePlan):
     """Construct exactly one engine from the canonical validated plan."""
+    if plan.family == "fixed_step":
+        return _create_fixed_step(graph, model, plan)
     plan = _validate_engine_plan(plan, model)
     options = plan.factory_kwargs()
     if plan.family == "markovian":
@@ -616,6 +642,9 @@ __all__ = [
     # Fused Triton kernel engines
     "RenewalEngineFused",
     "RenewalEngineFusedCUDAGraph",
+    # Equal time steps and stored event times
+    "RenewalEngineFixedStep",
+    "RenewalEngineFixedStepFused",
     # Graph-reusing independent trajectories
     "EnsembleEngine",
     # Factory functions (recommended)
