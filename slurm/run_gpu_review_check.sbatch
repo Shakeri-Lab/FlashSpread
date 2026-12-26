@@ -28,6 +28,10 @@
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:-$(pwd)}"
 
+# Slurm passes on the login shell's PATH. A conda environment active there would hide the
+# system's curl, tar and git, and an x86 one does not run on an ARM node.
+export PATH="/usr/bin:/bin:${PATH}"
+
 ARCH="$(uname -m)"
 echo "=== node: $(hostname) ${ARCH} ==="
 nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
