@@ -124,9 +124,9 @@ one day for the model above. `sim.engine.time_step` holds the step in use, and
 `EngineConfig(time_step=...)` changes it.
 
 `EngineConfig(stepping="adaptive")` chooses every step from the current rates instead. All
-other models and the ensembles work this way, and so did SEIR in the paper and in earlier
-versions of FlashSpread. This is how the two compare for the model above on a random
-degree-8 graph:
+other models and the ensembles work this way, and so did SEIR in earlier versions of
+FlashSpread (see the `jocs-submission` tag for the submitted JOCS snapshot). This is how the
+two compare for the model above on a random degree-8 graph:
 
 | Default settings | Steps to day 80 | Largest error, 10,000 nodes | Time, 100,000 nodes on four CPU cores |
 |---|---:|---|---:|

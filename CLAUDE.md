@@ -1,8 +1,7 @@
 # FlashSpread Development Notes
 
 These notes are for contributors and coding agents. Keep user-facing installation,
-examples, performance results, and citation details in [README.md](README.md). The current
-manuscript source is `docs/jocs/FlashSpread-JOCS.tex` (local and gitignored). When prose,
+examples, performance results, and citation details in [README.md](README.md). When prose,
 tests, and implementation disagree, inspect the live implementation and tests before
 changing a claim.
 
@@ -106,9 +105,10 @@ rule. The README and `results/gpu_review_check/` have the accuracy and timings b
 - `EngineConfig` never ignores an adaptive-only setting: it selects adaptive steps with
   `stepping="auto"` and is rejected with `stepping="fixed"` or `time_step`. Legacy engine
   keywords always select adaptive steps.
-- `default_time_step` is one day for the paper's model. A shorter infectious period, faster
+- `default_time_step` is one day for the quick-start SEIR model (`beta=0.25`, `mean_ei=5`,
+  `median_ei=4`, `mean_ir=7.5`, `median_ir=5`, degree 8). A shorter infectious period, faster
   transmission, or more contacts shorten it. Without that, the epidemic curve was off by up to
-  2.3% of the population at 64 times the paper's transmission rate. When changing the rule,
+  2.3% of the population at 64 times that transmission rate. When changing the rule,
   compare with a much finer step or exact simulation over a wide range of models and graphs.
 
 ### Ensembles
@@ -178,23 +178,24 @@ let the `tl.static_assert` in `_bernoulli_from_words` enforce it.
 
 ### Behaviour changes and what they do (not) invalidate
 
-- **Fixed steps for SEIR.** Default runs of the exact built-in `SEIRModel` used adaptive steps,
-  as in the paper, and now differ from earlier versions. `stepping="adaptive"`, any
-  adaptive-only setting, or any legacy engine keyword still selects the adaptive engines,
-  whose seeded trajectories are bitwise unchanged. Two things to know when porting code:
-  `Simulator.step()` now covers a day of the paper's model on CPU and ten on CUDA, so set
-  `time_step` and `batch_steps` for finer control; and `engine.state` and `engine.age` are
-  computed on access, so change them through `set_initial_state`, not in place.
+- **Fixed steps for SEIR.** Default runs of the exact built-in `SEIRModel` previously used
+  adaptive steps and now differ from earlier versions (see tag `jocs-submission` for the
+  earlier adaptive-default snapshot). `stepping="adaptive"`, any adaptive-only setting, or
+  any legacy engine keyword still selects the adaptive engines, whose seeded trajectories are
+  bitwise unchanged. Two things to know when porting code: `Simulator.step()` now covers one
+  day of the quick-start SEIR model on CPU and ten on CUDA, so set `time_step` and
+  `batch_steps` for finer control; and `engine.state` and `engine.age` are computed on access,
+  so change them through `set_initial_state`, not in place.
 - **Ensemble trajectories: version-dependent, and the A100 baseline is unaffected.** The
   historical packed 64-bit counter collapsed every transition probability to `p * 2**-32`
   *only on the Triton versions that widen the Philox words*. Measured with the historical
   code in place, 20 steps, 32 replicas, seed 7: Triton 3.2.0 and 3.3.1 accepted **0**
   transitions in every replica, while 3.6.0 accepted 99-170. With the two-word counter all
   three versions accept 99-170 identically. So recorded ensemble trajectories produced on
-  **Triton 3.6.0 (including the A100 acceptance runs and every manuscript figure) remain
-  valid**; anything produced on 3.2.x or 3.3.x is invalid. Timing measurements were never
-  affected either way, because the acceptance harness restores fixed checkpoints and the
-  step costs the same whether or not an event is accepted.
+  **Triton 3.6.0 (including the A100 acceptance runs) remain valid**; anything produced on
+  3.2.x or 3.3.x is invalid. Timing measurements were never affected either way, because the
+  acceptance harness restores fixed checkpoints and the step costs the same whether or not an
+  event is accepted.
 - **Episode streams.** `reset(episode=k)` for `k != 0` now yields different streams.
   `reset()`, `reset(episode=0)` and every base-seed run are bitwise unchanged.
 - **Global generators.** `Simulator` no longer seeds Python, NumPy, or Torch globally; doing
@@ -331,16 +332,13 @@ examples/                       # Simulator/EngineConfig examples
 experiments/                    # acceptance, profiling, and performance models
 tests/                          # CPU and GPU correctness/dispatch coverage
 slurm/                          # cluster wrappers
-docs/jocs/                      # local manuscript source (gitignored)
 ```
 
-## Cluster and manuscript workflow
+## Cluster workflow
 
 - GPU work uses SLURM allocation `-A cdt_computing`, partition `-p gpu`, and typically
   `--gres=gpu:a100:1`. Add the 80 GB constraint only when the workload needs it.
 - `/tmp` is node-local. Put SLURM stdout/stderr and artifacts on shared storage when they
   must remain visible after the job.
-- Manuscript source: `docs/jocs/FlashSpread-JOCS.tex`. Load the site TeX Live module and
-  use `latexmk -pdf`; do not commit generated TeX artifacts unless explicitly requested.
 - Preserve unrelated dirty worktree files. Stage explicit paths rather than `git add -A`.
 - Author commits as the repository owner; do not add an AI/Claude co-author trailer.

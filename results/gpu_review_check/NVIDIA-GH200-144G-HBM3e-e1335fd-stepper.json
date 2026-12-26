@@ -1,0 +1,140 @@
+{
+  "environment": {
+    "machine": "aarch64",
+    "python": "3.12.15",
+    "torch": "2.14.1+cu130",
+    "cuda": "13.0",
+    "triton": "3.8.0",
+    "device": "NVIDIA GH200 144G HBM3e",
+    "commit": "e1335fd",
+    "package_modified": false,
+    "memory_gb": 153.0
+  },
+  "quick": false,
+  "results": {
+    "stepper": {
+      "accuracy": {
+        "time_step": 1.0,
+        "runs": 200,
+        "steps": 80,
+        "d_peak": -0.0001,
+        "se_peak": 0.0003,
+        "d_t_peak": -0.0355,
+        "se_t_peak": 0.0395,
+        "d_t_half": -0.0436,
+        "se_t_half": 0.0247
+      },
+      "time_to_day_80": [
+        {
+          "graph": "random regular",
+          "nodes": 10000,
+          "adaptive": {
+            "steps": 1550,
+            "s": 0.01664,
+            "all_s": [
+              0.01664,
+              0.01585,
+              0.01677
+            ],
+            "setup_s": 0.00033,
+            "peak": 0.3809
+          },
+          "fixed": {
+            "steps": 80,
+            "s": 0.00126,
+            "all_s": [
+              0.00126,
+              0.00126,
+              0.00123
+            ],
+            "setup_s": 0.00342,
+            "peak": 0.374
+          },
+          "speedup": 13.2
+        },
+        {
+          "graph": "random regular",
+          "nodes": 1000000,
+          "adaptive": {
+            "steps": 2100,
+            "s": 0.0931,
+            "all_s": [
+              0.09448,
+              0.09299,
+              0.0931
+            ],
+            "setup_s": 0.00039,
+            "peak": 0.379
+          },
+          "fixed": {
+            "steps": 80,
+            "s": 0.00306,
+            "all_s": [
+              0.00309,
+              0.00306,
+              0.00306
+            ],
+            "setup_s": 0.00309,
+            "peak": 0.3794
+          },
+          "speedup": 30.4
+        },
+        {
+          "graph": "random regular",
+          "nodes": 10000000,
+          "adaptive": {
+            "steps": 2350,
+            "s": 1.05382,
+            "all_s": [
+              1.05382,
+              1.04783,
+              1.07455
+            ],
+            "setup_s": 0.00055,
+            "peak": 0.3789
+          },
+          "fixed": {
+            "steps": 80,
+            "s": 0.04455,
+            "all_s": [
+              0.04456,
+              0.04455,
+              0.04446
+            ],
+            "setup_s": 0.01024,
+            "peak": 0.3799
+          },
+          "speedup": 23.7
+        },
+        {
+          "graph": "hub-heavy",
+          "nodes": 1000000,
+          "adaptive": {
+            "steps": 2800,
+            "s": 0.43523,
+            "all_s": [
+              0.43523,
+              0.43361,
+              0.44375
+            ],
+            "setup_s": 0.00041,
+            "peak": 0.3933
+          },
+          "fixed": {
+            "steps": 80,
+            "s": 0.01478,
+            "all_s": [
+              0.01435,
+              0.01479,
+              0.01478
+            ],
+            "setup_s": 0.00308,
+            "peak": 0.3931
+          },
+          "speedup": 29.4
+        }
+      ]
+    }
+  },
+  "errors": {}
+}
