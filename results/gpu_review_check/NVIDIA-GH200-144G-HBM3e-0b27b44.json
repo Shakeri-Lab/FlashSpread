@@ -1,0 +1,228 @@
+{
+  "environment": {
+    "machine": "aarch64",
+    "python": "3.12.15",
+    "torch": "2.14.1+cu130",
+    "cuda": "13.0",
+    "triton": "3.8.0",
+    "device": "NVIDIA GH200 144G HBM3e",
+    "commit": "0b27b44",
+    "package_modified": false,
+    "memory_gb": 153.0
+  },
+  "quick": false,
+  "results": {
+    "throughput": [
+      {
+        "nodes": 1000000,
+        "graph": "circulant",
+        "phase": "early",
+        "us_per_step": 41.57,
+        "G_NUPS": 24.054
+      },
+      {
+        "nodes": 1000000,
+        "graph": "circulant",
+        "phase": "peak",
+        "us_per_step": 39.07,
+        "G_NUPS": 25.593
+      },
+      {
+        "nodes": 1000000,
+        "graph": "random regular",
+        "phase": "early",
+        "us_per_step": 80.28,
+        "G_NUPS": 12.457
+      },
+      {
+        "nodes": 1000000,
+        "graph": "random regular",
+        "phase": "peak",
+        "us_per_step": 47.45,
+        "G_NUPS": 21.073
+      },
+      {
+        "nodes": 10000000,
+        "graph": "circulant",
+        "phase": "early",
+        "us_per_step": 358.69,
+        "G_NUPS": 27.879
+      },
+      {
+        "nodes": 10000000,
+        "graph": "circulant",
+        "phase": "peak",
+        "us_per_step": 352.06,
+        "G_NUPS": 28.404
+      },
+      {
+        "nodes": 10000000,
+        "graph": "random regular",
+        "phase": "early",
+        "us_per_step": 1100.5,
+        "G_NUPS": 9.087
+      },
+      {
+        "nodes": 10000000,
+        "graph": "random regular",
+        "phase": "peak",
+        "us_per_step": 490.02,
+        "G_NUPS": 20.407
+      }
+    ],
+    "lag": [
+      {
+        "epsilon": 0.03,
+        "tau_max": 1.0,
+        "runs": 64,
+        "steps": 1496,
+        "d_peak": 0.0008,
+        "se_peak": 0.0007,
+        "d_t_peak": 0.4828,
+        "se_t_peak": 0.069,
+        "d_t_half": 0.3361,
+        "se_t_half": 0.0404
+      },
+      {
+        "epsilon": 0.03,
+        "tau_max": 0.1,
+        "runs": 64,
+        "steps": 1652,
+        "d_peak": 0.0006,
+        "se_peak": 0.0006,
+        "d_t_peak": 0.1969,
+        "se_t_peak": 0.0602,
+        "d_t_half": 0.1362,
+        "se_t_half": 0.0429
+      }
+    ],
+    "recording": {
+      "asked_until": 100.0,
+      "asked_every": 1.0,
+      "steps_per_launch": 50,
+      "stopped_at": 104.07,
+      "samples": 34,
+      "largest_gap_days": 5.0
+    },
+    "nan": {
+      "nan_age_detected": true,
+      "message": "Fused renewal CUDA Graph elapsed time is non-finite or non-positive; check model parameters, edge we"
+    },
+    "stepper": {
+      "accuracy": {
+        "time_step": 1.0,
+        "runs": 200,
+        "steps": 80,
+        "d_peak": -0.0001,
+        "se_peak": 0.0003,
+        "d_t_peak": -0.0355,
+        "se_t_peak": 0.0395,
+        "d_t_half": -0.0436,
+        "se_t_half": 0.0247
+      },
+      "time_to_day_80": [
+        {
+          "graph": "random regular",
+          "nodes": 10000,
+          "adaptive": {
+            "steps": 1550,
+            "s": 0.01608,
+            "all_s": [
+              0.01608,
+              0.0155,
+              0.01637
+            ],
+            "peak": 0.3809
+          },
+          "fixed": {
+            "steps": 80,
+            "s": 0.00116,
+            "all_s": [
+              0.00118,
+              0.00116,
+              0.00115
+            ],
+            "peak": 0.374
+          },
+          "speedup": 13.9
+        },
+        {
+          "graph": "random regular",
+          "nodes": 1000000,
+          "adaptive": {
+            "steps": 2100,
+            "s": 0.09288,
+            "all_s": [
+              0.09408,
+              0.09241,
+              0.09288
+            ],
+            "peak": 0.379
+          },
+          "fixed": {
+            "steps": 80,
+            "s": 0.00304,
+            "all_s": [
+              0.00304,
+              0.00302,
+              0.00304
+            ],
+            "peak": 0.3794
+          },
+          "speedup": 30.6
+        },
+        {
+          "graph": "random regular",
+          "nodes": 10000000,
+          "adaptive": {
+            "steps": 2350,
+            "s": 1.05228,
+            "all_s": [
+              1.05228,
+              1.04653,
+              1.07256
+            ],
+            "peak": 0.3789
+          },
+          "fixed": {
+            "steps": 80,
+            "s": 0.04457,
+            "all_s": [
+              0.04461,
+              0.04449,
+              0.04457
+            ],
+            "peak": 0.3799
+          },
+          "speedup": 23.6
+        },
+        {
+          "graph": "hub-heavy",
+          "nodes": 1000000,
+          "adaptive": {
+            "steps": 2800,
+            "s": 0.43414,
+            "all_s": [
+              0.43414,
+              0.43296,
+              0.44182
+            ],
+            "peak": 0.3933
+          },
+          "fixed": {
+            "steps": 80,
+            "s": 0.0144,
+            "all_s": [
+              0.0144,
+              0.0144,
+              0.01436
+            ],
+            "peak": 0.3931
+          },
+          "speedup": 30.1
+        }
+      ]
+    }
+  },
+  "errors": {}
+}

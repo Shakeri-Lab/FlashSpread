@@ -86,8 +86,9 @@ class Simulator:
         engine: optional pre-built engine to use verbatim (escape hatch); when
             given, engine auto-selection is skipped. It keeps its own random
             stream unless ``seed`` is also given, which reseeds it.
-        **engine_kwargs: forwarded to the engine factory (e.g. ``epsilon``,
-            ``tau_max``, ``steps_per_launch``, ``use_cuda_graph``).
+        **engine_kwargs: legacy keywords for the engine factory (e.g. ``epsilon``,
+            ``tau_max``, ``steps_per_launch``, ``use_cuda_graph``). They always select
+            adaptive steps.
 
     Note:
         CPU execution is a correctness/reference path for both engine families.
@@ -333,11 +334,16 @@ class Simulator:
             seed: int | None = None) -> Trajectory:
         """Run to ``until`` (simulated time), sampling every ``record_every``.
 
-        Records the initial state, then approximately every ``record_every`` time
-        units, then the final state.
+        Records the initial state, then every ``record_every`` time units, then the
+        final state.
+
+        With fixed steps, the default for the built-in SEIR model, the run ends at the
+        first step at or past ``until``, batched or not. Samples are exact multiples of
+        ``record_every`` after the start, because the engine keeps event times.
 
         .. warning::
-           **The stop time is granular, not exact.** A batched (CUDA-Graph)
+           **With adaptive steps, sample and stop times are granular, not exact.**
+           A sample is taken after the step in which it falls due. A batched (CUDA-Graph)
            engine advances ``steps_per_launch`` internal steps per call and
            cannot be interrupted mid-window, so the run stops at the first
            sample *at or past* ``until`` and can overshoot it by up to one
@@ -355,10 +361,6 @@ class Simulator:
            odd ``steps_per_launch`` **up to the next even number** -- asking for
            1 silently gives you 2. Read :attr:`steps_per_launch` back to see the
            window you actually got.
-
-        With ``EngineConfig(stepping="fixed")`` the run ends at the first step at or
-        past ``until``, batched or not. Samples are exact multiples of
-        ``record_every`` after the start, because the engine keeps event times.
 
         Returns:
             A :class:`~flashspread.Trajectory`.

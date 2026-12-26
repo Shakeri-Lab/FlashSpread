@@ -268,12 +268,13 @@ def test_default_step_cap_follows_the_model_family():
     graph = GraphCSR(torch.tensor([[0, 1], [1, 0]]), 2)
     for model, default in ((SEIRModel(), 0.1), (SISModel(), 1.0)):
         for tau_max, expected in ((None, default), (0.4, 0.4)):
-            config = EngineConfig(tau_max=tau_max)
+            config = EngineConfig(stepping="adaptive", tau_max=tau_max)
             options = {} if tau_max is None else {"tau_max": tau_max}
+            legacy = {"use_cuda_graph": False, **options}
             engines = [
                 Simulator(graph, model, device="cpu", config=config).engine,
-                Simulator(graph, model, device="cpu", **options).engine,
-                create_engine(graph, model, device="cpu", **options),
+                Simulator(graph, model, device="cpu", **legacy).engine,
+                create_engine(graph, model, device="cpu", **legacy),
                 create_ensemble_engine(graph, model, 2, device="cpu", **options),
                 ensemble.ReferenceEnsembleEngine(graph, model, 2, **options),
             ]

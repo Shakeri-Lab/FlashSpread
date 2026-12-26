@@ -75,7 +75,9 @@ _DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)]
 @pytest.mark.parametrize("transmission", ["constant", "age_dependent"])
 def test_simulator_raises_on_a_nan_age(device, transmission):
     model = fs.SEIRModel(beta=0.3, transmission_mode=transmission)
-    sim = fs.Simulator(_graph(device), model, device=device, seed=0).seed_infection(8)
+    config = fs.EngineConfig(stepping="adaptive")  # fixed steps have no stored ages
+    sim = fs.Simulator(_graph(device), model, device=device, seed=0, config=config)
+    sim.seed_infection(8)
     node = int((sim.engine.state == model.exposed).nonzero()[0])
     sim.engine.age[node] = float("nan")
     with pytest.raises(FloatingPointError):

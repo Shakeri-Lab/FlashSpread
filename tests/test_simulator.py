@@ -23,6 +23,11 @@ def _seir():
                         mean_ir=7.5, median_ir=5.0)
 
 
+@pytest.fixture(params=["adaptive", "fixed"])
+def config(request):
+    return fs.EngineConfig(stepping=request.param)
+
+
 class TestPublicSurface:
     def test_blessed_names_exported(self):
         for name in ("Simulator", "EngineConfig", "Trajectory", "regular_graph", "barabasi_albert",
@@ -52,9 +57,10 @@ class TestPublicSurface:
 
 
 class TestSimulatorCPU:
-    def test_seir_runs_on_cpu_and_conserves_population(self):
+    def test_seir_runs_on_cpu_and_conserves_population(self, config):
         g = _graph()
-        sim = fs.Simulator(g, _seir(), device="cpu", seed=0).seed_infection(40)
+        sim = fs.Simulator(g, _seir(), device="cpu", seed=0, config=config)
+        sim.seed_infection(40)
         traj = sim.run(until=20.0, record_every=2.0)
         assert isinstance(traj, fs.Trajectory)
         # population conserved at every recorded sample
@@ -63,9 +69,10 @@ class TestSimulatorCPU:
         assert traj.times[0] == 0.0
         assert traj.times[-1] >= 20.0          # runs to at least `until`
 
-    def test_trajectory_observables(self):
+    def test_trajectory_observables(self, config):
         g = _graph()
-        sim = fs.Simulator(g, _seir(), device="cpu", seed=0).seed_infection(40)
+        sim = fs.Simulator(g, _seir(), device="cpu", seed=0, config=config)
+        sim.seed_infection(40)
         traj = sim.run(until=20.0, record_every=2.0)
         assert traj.state_names[:1] == ("S",)
         assert 0 <= traj.peak_infected <= g.num_nodes
@@ -117,10 +124,14 @@ class TestSimulatorCPU:
         assert traj.susceptible_state == 1
         assert traj.final_attack_rate == pytest.approx(0.25)
 
-    def test_reproducible_same_seed(self):
+    def test_reproducible_same_seed(self, config):
         g = _graph()
-        a = fs.Simulator(g, _seir(), device="cpu", seed=7).seed_infection(40).run(until=10.0)
-        b = fs.Simulator(g, _seir(), device="cpu", seed=7).seed_infection(40).run(until=10.0)
+        a, b = (
+            fs.Simulator(g, _seir(), device="cpu", seed=7, config=config)
+            .seed_infection(40)
+            .run(until=10.0)
+            for _ in range(2)
+        )
         assert np.array_equal(a.counts, b.counts)
 
     def test_chaining_returns_self(self):
@@ -129,18 +140,19 @@ class TestSimulatorCPU:
         assert sim.seed_infection(10) is sim
         assert sim.reset() is sim
 
-    def test_step_returns_elapsed_time(self):
+    def test_step_returns_elapsed_time(self, config):
         g = _graph()
-        sim = fs.Simulator(g, _seir(), device="cpu", seed=0).seed_infection(10)
+        sim = fs.Simulator(g, _seir(), device="cpu", seed=0, config=config)
+        sim.seed_infection(10)
         t0 = sim.current_time
         tau = sim.step()
         assert tau > 0
         assert sim.current_time > t0
 
-    def test_steps_per_launch_exposed(self):
+    def test_steps_per_launch_exposed(self, config):
         # CPU renewal path is eager -> window of 1 (so run() stops tightly).
         g = _graph()
-        sim = fs.Simulator(g, _seir(), device="cpu", seed=0)
+        sim = fs.Simulator(g, _seir(), device="cpu", seed=0, config=config)
         assert sim.steps_per_launch == 1
 
     def test_markovian_runs_on_cpu_and_conserves_population(self):
@@ -155,7 +167,8 @@ class TestSimulatorCPU:
     def test_age_dependent_transmission_uses_cpu_reference_path(self):
         g = _graph(n=80, d=4)
         model = fs.SEIRModel(transmission_mode="age_dependent")
-        sim = fs.Simulator(g, model, device="cpu", seed=4).seed_infection(8)
+        config = fs.EngineConfig(stepping="adaptive")
+        sim = fs.Simulator(g, model, device="cpu", seed=4, config=config).seed_infection(8)
         assert type(sim.engine).__name__ == "RenewalEngineNonMarkov"
         assert sim.step() > 0.0
 

@@ -13,7 +13,7 @@ import torch
 import flashspread as fs
 from flashspread import EngineConfig
 from flashspread.core.reference import reference_influence_infectivity_csr
-from flashspread.engines import RenewalEngineFixedStep, create_ensemble_engine
+from flashspread.engines import RenewalEngine, RenewalEngineFixedStep, create_ensemble_engine
 from flashspread.engines.renewal_fixed_step import default_time_step
 from flashspread.models.hazards import lognormal_hazard_stable
 
@@ -505,10 +505,8 @@ def test_cuda_execution_reproduces_the_reference_engine(transmission, traversal)
 
 @pytest.mark.gpu
 def test_cuda_default_is_a_captured_window():
-    sim = fs.Simulator(
-        _graph(_contacts(500), device="cuda"), _model(), device="cuda", seed=0,
-        config=EngineConfig(stepping="fixed"),
-    ).seed_infection(20)
+    graph = _graph(_contacts(500), device="cuda")
+    sim = fs.Simulator(graph, _model(), device="cuda", seed=0).seed_infection(20)
     assert type(sim.engine).__name__ == "RenewalEngineFixedStepFused"
     assert sim.steps_per_launch == 10 and sim.step() == 10.0
     assert sim.run(until=12.5).times[-1] == 13.0
@@ -576,23 +574,63 @@ def test_transmission_override_reaches_the_engine_but_not_the_callers_model():
     assert model.transmission_mode == "constant"
 
 
+def _family(model, device="cuda", **options):
+    return EngineConfig(**options)._resolve_plan(
+        torch.device(device), markovian=model.is_markovian, model=model
+    ).family
+
+
+def test_auto_takes_fixed_steps_for_the_built_in_seir_model_only():
+    class Custom(fs.SEIRModel):
+        pass
+
+    assert EngineConfig().stepping == "auto"
+    for device in ("cpu", "cuda"):
+        assert _family(_model(), device) == "fixed_step"
+        assert _family(_model(), device, stepping="adaptive") == "renewal"
+        assert _family(Custom(), device) == "renewal"
+        assert _family(fs.SISModel(), device) == _family(fs.SIRModel(), device) == "markovian"
+    options = dict(execution="eager", traversal="warp", transmission="age_dependent")
+    assert _family(_model(), batch_steps=2, **options) == "fixed_step"
+
+    graph = _graph(_contacts(50))
+    assert type(fs.Simulator(graph, _model(), device="cpu").engine) is RenewalEngineFixedStep
+    legacy = fs.Simulator(graph, _model(), device="cpu", epsilon=0.03)
+    assert type(legacy.engine) is RenewalEngine
+    # The legacy factories only know adaptive steps.
+    resolved = EngineConfig().resolve(torch.device("cpu"), markovian=False, model=_model())
+    assert (resolved["epsilon"], resolved["tau_max"], resolved["steps_per_launch"]) == (
+        0.03, 0.1, 50,
+    )
+
+
 @pytest.mark.parametrize(
-    ("options", "message"),
+    "options",
     [
-        ({"stepping": "adaptive", "time_step": 1.0}, "requires stepping='fixed'"),
+        {"epsilon": 0.03},  # the default value, but asked for
+        {"tau_max": 0.1},
+        {"compact": True},
+        {"precision": "mixed"},
+        {"traversal": "merge"},
+        {"nodes_per_block": 4},
+    ],
+    ids=lambda options: next(iter(options)),
+)
+def test_adaptive_settings_select_adaptive_steps_or_are_rejected(options):
+    assert _family(_model(), **options) == "renewal"
+    for request in ({"stepping": "fixed"}, {"time_step": 0.5}):
+        with pytest.raises(ValueError, match=f"do not support {next(iter(options))}"):
+            EngineConfig(**request, **options)
+
+
+def test_config_rejects_impossible_steps():
+    for options, message in (
+        ({"stepping": "adaptive", "time_step": 1.0}, "time_step has no effect"),
         ({"stepping": "leap"}, "stepping must be one of"),
         ({"time_step": 0.0}, "time_step must be positive"),
-        ({"traversal": "merge"}, "not available"),
-        ({"tau_max": 0.1}, "tau_max has no effect"),
-        ({"epsilon": 0.01}, "epsilon has no effect"),
-        ({"compact": True}, "compact has no effect"),
-        ({"precision": "mixed"}, "precision has no effect"),
-        ({"nodes_per_block": 4}, "nodes_per_block has no effect"),
-    ],
-)
-def test_config_rejects_settings_that_would_be_ignored(options, message):
-    with pytest.raises(ValueError, match=message):
-        EngineConfig(**{"stepping": "fixed", **options})
+    ):
+        with pytest.raises(ValueError, match=message):
+            EngineConfig(**options)
 
 
 def test_config_rejects_unsupported_models_and_devices():
@@ -602,6 +640,8 @@ def test_config_rejects_unsupported_models_and_devices():
     for model in (Custom(), fs.SIRModel(), fs.SISModel()):
         with pytest.raises(TypeError, match="built-in SEIRModel"):
             _plan("cpu", model=model)
+        with pytest.raises(TypeError, match="built-in SEIRModel"):
+            _family(model, time_step=0.5)
     for device, options in (
         ("cpu", {"backend": "fused"}),
         ("cpu", {"execution": "cuda_graph"}),
@@ -621,8 +661,9 @@ def test_cpu_run_does_not_load_triton():
 import sys
 import flashspread as fs
 graph = fs.regular_graph(64, degree=4, algorithm="circulant", device="cpu")
-config = fs.EngineConfig(stepping="fixed")
-fs.Simulator(graph, fs.SEIRModel(), device="cpu", config=config).seed_infection(4).run(until=5.0)
+sim = fs.Simulator(graph, fs.SEIRModel(), device="cpu").seed_infection(4)
+sim.run(until=5.0)
+assert type(sim.engine).__name__ == "RenewalEngineFixedStep"
 assert "triton" not in sys.modules
 """
     result = subprocess.run(

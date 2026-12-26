@@ -328,9 +328,10 @@ def create_renewal_engine(
     use_active_compaction: bool = False,
 ):
     """
-    Factory function to create the recommended Renewal engine.
+    Factory function to create a renewal engine that takes adaptive steps.
 
-    Default configuration: RenewalEngineFusedCUDAGraph (fastest).
+    Default configuration: RenewalEngineFusedCUDAGraph. For the built-in SEIR model,
+    :func:`create_engine` takes fixed steps by default, which are faster.
 
     Args:
         graph: Network object with edge_index and csr attributes
@@ -450,11 +451,12 @@ def create_engine(
 ):
     """Create one scalar engine through the canonical family dispatch.
 
-    ``config`` selects the declarative :class:`flashspread.EngineConfig` path.
-    Without it, legacy factory keywords retain the historical
-    :class:`flashspread.Simulator` auto policy: Markovian models use their one
-    device-adaptive engine; renewal models prefer supported fused CUDA execution
-    and otherwise select the appropriate eager/CUDA-Graph reference variant.
+    ``config`` selects the declarative :class:`flashspread.EngineConfig` path, and so
+    does a call without any engine keyword, which uses ``EngineConfig()``. Legacy
+    factory keywords retain the historical :class:`flashspread.Simulator` auto policy
+    and always take adaptive steps: Markovian models use their one device-adaptive
+    engine; renewal models prefer supported fused CUDA execution and otherwise select
+    the appropriate eager/CUDA-Graph reference variant.
 
     The family-specific factory functions remain compatible adapters around the
     same typed plan and constructor. Passing both ``config`` and legacy engine
@@ -474,6 +476,8 @@ def create_engine(
             "pass either config=EngineConfig(...) or legacy engine keyword "
             "arguments, not both"
         )
+    if config is None and not engine_kwargs:
+        config = EngineConfig()
     seed = resolve_seed(seed)
     markovian = is_markovian(model)
     if config is not None:

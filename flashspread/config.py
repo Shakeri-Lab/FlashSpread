@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 import operator
 from typing import Literal
 
@@ -14,8 +14,21 @@ Execution = Literal["auto", "eager", "cuda_graph"]
 Traversal = Literal["auto", "thread", "warp", "merge"]
 Transmission = Literal["model", "constant", "age_dependent"]
 Precision = Literal["fp32", "bf16_weights", "mixed"]
-Stepping = Literal["adaptive", "fixed"]
+Stepping = Literal["auto", "adaptive", "fixed"]
 _EngineFamily = Literal["markovian", "renewal", "fixed_step"]
+
+# Fixed steps have these settings. All others belong to adaptive steps.
+_FIXED_STEP_SETTINGS = frozenset(
+    {
+        "backend",
+        "execution",
+        "traversal",
+        "transmission",
+        "batch_steps",
+        "stepping",
+        "time_step",
+    }
+)
 
 
 def supports_fused_renewal(model) -> bool:
@@ -190,13 +203,19 @@ class EngineConfig:
     can use this immutable object so invalid combinations fail before an engine
     allocates memory or captures a CUDA Graph.
 
-    ``tau_max`` caps one internal step, in the model's time unit. ``None`` uses the
-    default of the model's family: 0.1 for renewal models, 1.0 for Markovian ones.
-    The engine's ``tau_max`` attribute holds the value in use.
-
     ``stepping="fixed"`` advances the built-in SEIR model in equal steps of
-    ``time_step`` instead; ``None`` derives the step from the model and the graph. See
+    ``time_step``; ``None`` derives the step from the model and the graph. See
     :class:`~flashspread.engines.renewal_fixed_step.RenewalEngineFixedStep`.
+
+    ``stepping="adaptive"`` chooses every step from the current rates. ``epsilon``
+    bounds the hazard accumulated in one step (default 0.03), and ``tau_max`` caps the
+    step in the model's time unit. ``tau_max=None`` uses the default of the model's
+    family: 0.1 for renewal models, 1.0 for Markovian ones. The engine's ``tau_max``
+    attribute holds the value in use.
+
+    ``stepping="auto"`` takes fixed steps for the built-in SEIR model and adaptive ones
+    for every other model. A setting that only adaptive steps have, such as
+    ``epsilon``, ``tau_max``, ``precision``, or ``compact``, also selects adaptive steps.
 
     ``batch_steps`` is the number of steps in one CUDA Graph replay: by default 50,
     or 10 of the much longer fixed steps.
@@ -209,7 +228,7 @@ class EngineConfig:
     precision: Precision = "fp32"
     compact: bool = False
     batch_steps: int | None = None
-    epsilon: float = 0.03
+    epsilon: float | None = None
     tau_max: float | None = None
     max_prob: float = 0.1
     theta: float = 0.01
@@ -217,7 +236,7 @@ class EngineConfig:
     nodes_per_block: int = 8
     lanes_per_node: int = 32
     edges_per_merge_block: int = 1024
-    stepping: Stepping = "adaptive"
+    stepping: Stepping = "auto"
     time_step: float | None = None
 
     def __post_init__(self) -> None:
@@ -233,7 +252,7 @@ class EngineConfig:
                 self.precision,
                 {"fp32", "bf16_weights", "mixed"},
             ),
-            "stepping": (self.stepping, {"adaptive", "fixed"}),
+            "stepping": (self.stepping, {"auto", "adaptive", "fixed"}),
         }
         for name, (value, allowed) in choices.items():
             if not isinstance(value, str):
@@ -264,13 +283,12 @@ class EngineConfig:
         if integer_fields.get("batch_steps", 1) <= 0:
             raise ValueError("batch_steps must be positive")
 
-        for name in ("epsilon", "max_prob", "theta", "tau_min"):
+        for name in ("max_prob", "theta", "tau_min"):
             validate_fp32_control(name, getattr(self, name), positive=True)
-        if self.tau_max is not None:
-            validate_fp32_control("tau_max", self.tau_max, positive=True)
+        for name in ("epsilon", "tau_max", "time_step"):
+            if getattr(self, name) is not None:
+                validate_fp32_control(name, getattr(self, name), positive=True)
 
-        if self.epsilon <= 0.0:
-            raise ValueError("epsilon must be finite and positive")
         if not 0.0 < self.max_prob < 1.0:
             raise ValueError("max_prob must be finite and in (0, 1)")
         if self.theta <= 0.0:
@@ -289,28 +307,42 @@ class EngineConfig:
             raise ValueError("nodes_per_block * lanes_per_node must be <= 1024")
         self._validate_stepping()
 
+    @property
+    def _adaptive_settings(self) -> list[str]:
+        """Settings given here that fixed steps do not have."""
+        given = [
+            field.name
+            for field in fields(self)
+            if field.name not in _FIXED_STEP_SETTINGS
+            and getattr(self, field.name) != field.default
+        ]
+        if self.traversal == "merge":
+            given.append("traversal='merge'")
+        return given
+
+    @property
+    def _requires_fixed_steps(self) -> bool:
+        return self.stepping == "fixed" or self.time_step is not None
+
     def _validate_stepping(self) -> None:
         """Reject options that the chosen kind of step would silently ignore."""
-        if self.stepping == "adaptive":
-            if self.time_step is not None:
-                raise ValueError("time_step requires stepping='fixed'")
-            return
-        if self.time_step is not None:
-            validate_fp32_control("time_step", self.time_step, positive=True)
-        if self.traversal == "merge":
-            raise ValueError("traversal='merge' is not available with stepping='fixed'")
-        shared = {
-            "backend",
-            "execution",
-            "traversal",
-            "transmission",
-            "batch_steps",
-            "stepping",
-            "time_step",
-        }
-        for field in fields(self):
-            if field.name not in shared and getattr(self, field.name) != field.default:
-                raise ValueError(f"{field.name} has no effect with stepping='fixed'")
+        if self.stepping == "adaptive" and self.time_step is not None:
+            raise ValueError("time_step has no effect with stepping='adaptive'")
+        if self._requires_fixed_steps and self._adaptive_settings:
+            raise ValueError(
+                f"fixed steps do not support {', '.join(self._adaptive_settings)}; "
+                "use stepping='adaptive' without time_step"
+            )
+
+    def _takes_fixed_steps(self, model, *, markovian: bool) -> bool:
+        supported = not markovian and supports_fused_renewal(model)
+        if self._requires_fixed_steps:
+            if not supported:
+                raise TypeError(
+                    "fixed steps require the exact, unmodified built-in SEIRModel"
+                )
+            return True
+        return self.stepping == "auto" and supported and not self._adaptive_settings
 
     def _resolve_plan(
         self,
@@ -321,11 +353,7 @@ class EngineConfig:
         seed: int = 12345,
     ) -> _ResolvedEnginePlan:
         """Resolve declarative policy once into a typed construction plan."""
-        fixed = self.stepping == "fixed"
-        if fixed and (markovian or not supports_fused_renewal(model)):
-            raise TypeError(
-                "stepping='fixed' requires the exact, unmodified built-in SEIRModel"
-            )
+        fixed = self._takes_fixed_steps(model, markovian=markovian)
         backend = self.backend
         if backend == "auto":
             backend = (
@@ -359,10 +387,12 @@ class EngineConfig:
             raise ValueError("transmission is not configurable for Markovian models")
         if markovian and self.precision != "fp32":
             raise ValueError("precision is not configurable for Markovian models")
-        tau_max = self.tau_max
-        if tau_max is None:
-            from .engines import MARKOVIAN_DEFAULTS, RENEWAL_DEFAULTS
+        from .engines import MARKOVIAN_DEFAULTS, RENEWAL_DEFAULTS
 
+        epsilon, tau_max = self.epsilon, self.tau_max
+        if epsilon is None:
+            epsilon = RENEWAL_DEFAULTS["epsilon"]
+        if tau_max is None:
             tau_max = (MARKOVIAN_DEFAULTS if markovian else RENEWAL_DEFAULTS)["tau_max"]
         if markovian and self.tau_min > tau_max:
             raise ValueError("Markovian models require tau_min <= tau_max")
@@ -403,7 +433,7 @@ class EngineConfig:
         if fixed:
             if execution == "cuda_graph" and backend != "fused":
                 raise ValueError(
-                    "stepping='fixed' requires the fused backend for CUDA-Graph execution"
+                    "fixed steps require the fused backend for CUDA-Graph execution"
                 )
             return _ResolvedEnginePlan(
                 family="fixed_step",
@@ -433,7 +463,7 @@ class EngineConfig:
                 "use_active_compaction": self.compact,
                 "csr_strategy": traversal,
                 "steps_per_launch": batch_steps,
-                "epsilon": self.epsilon,
+                "epsilon": epsilon,
                 "tau_max": tau_max,
                 "nodes_per_block": self.nodes_per_block,
                 "lanes_per_node": self.lanes_per_node,
@@ -442,13 +472,17 @@ class EngineConfig:
         )
 
     def resolve(self, device: _DeviceLike, *, markovian: bool, model) -> dict:
-        """Translate declarative choices into legacy factory arguments."""
-        if self.stepping == "fixed":
+        """Translate declarative choices into legacy factory arguments.
+
+        The legacy factories only take adaptive steps, so ``stepping="auto"`` means
+        adaptive here.
+        """
+        if self._requires_fixed_steps:
             raise ValueError(
-                "stepping='fixed' has no legacy factory arguments; pass this config "
-                "to Simulator or create_engine"
+                "fixed steps have no legacy factory arguments; pass this config to "
+                "Simulator or create_engine"
             )
-        return self._resolve_plan(
+        return replace(self, stepping="adaptive")._resolve_plan(
             device,
             markovian=markovian,
             model=model,

@@ -347,7 +347,7 @@ def _make_simulator(args: argparse.Namespace):
     config = fs.EngineConfig(
         backend="fused", execution="cuda_graph", traversal=traversal,
         transmission=transmission, precision=precision, compact=compact,
-        batch_steps=args.batch_steps, tau_max=TAU_MAX,
+        batch_steps=args.batch_steps, stepping="adaptive", tau_max=TAU_MAX,
     )
     simulator = fs.Simulator(graph, model, device=args.device, seed=args.seed, config=config)
     csr = graph.csr if hasattr(graph, "csr") else graph

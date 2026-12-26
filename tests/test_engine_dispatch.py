@@ -148,12 +148,21 @@ def test_engine_config_dict_is_a_view_of_the_typed_plan():
 def test_canonical_dispatch_preserves_family_and_auto_backend_policy(monkeypatch):
     import flashspread.engines.markovian as markovian
     import flashspread.engines.renewal as renewal
+    import flashspread.engines.renewal_fixed_step as fixed
     import flashspread.engines.renewal_fused as fused
 
+    class AdaptiveSpy(_Spy):
+        pass
+
+    class FixedSpy(_Spy):
+        pass
+
     monkeypatch.setattr(markovian, "MarkovianEngine", _Spy)
-    monkeypatch.setattr(renewal, "RenewalEngine", _Spy)
-    monkeypatch.setattr(renewal, "RenewalEngineNonMarkov", _Spy)
-    monkeypatch.setattr(fused, "RenewalEngineFusedCUDAGraph", _Spy)
+    monkeypatch.setattr(renewal, "RenewalEngine", AdaptiveSpy)
+    monkeypatch.setattr(renewal, "RenewalEngineNonMarkov", AdaptiveSpy)
+    monkeypatch.setattr(fused, "RenewalEngineFusedCUDAGraph", AdaptiveSpy)
+    monkeypatch.setattr(fixed, "RenewalEngineFixedStep", FixedSpy)
+    monkeypatch.setattr(fixed, "RenewalEngineFixedStepFused", FixedSpy)
 
     markov = create_engine(object(), SISModel(), device="cpu", seed=11)
     assert markov.kwargs["device"] == "cpu"
@@ -161,6 +170,7 @@ def test_canonical_dispatch_preserves_family_and_auto_backend_policy(monkeypatch
     assert "steps_per_launch" not in markov.kwargs
 
     generic = create_engine(object(), _GenericRenewal(), device="cuda:1", seed=13)
+    assert type(generic) is AdaptiveSpy
     assert generic.kwargs["device"] == "cuda:1"
     assert generic.kwargs["seed"] == 13
 
@@ -170,18 +180,26 @@ def test_canonical_dispatch_preserves_family_and_auto_backend_policy(monkeypatch
         device="cpu",
         seed=17,
     )
+    assert type(age_dependent) is FixedSpy
     assert age_dependent.kwargs["device"] == "cpu"
     assert age_dependent.model.transmission_mode == "age_dependent"
 
-    fused_engine = create_engine(
-        object(),
-        SEIRModel(),
-        device="cuda:1",
-        seed=19,
-    )
-    assert fused_engine.kwargs["device"] == "cuda:1"
-    assert fused_engine.kwargs["seed"] == 19
-    assert fused_engine.kwargs["steps_per_launch"] == 50
+    # The built-in SEIR model takes fixed steps, unless legacy keywords or adaptive
+    # settings are given.
+    for options, spy, window in (
+        ({}, FixedSpy, 10),
+        ({"use_cuda_graph": True}, AdaptiveSpy, 50),
+        ({"epsilon": 0.03}, AdaptiveSpy, 50),
+        ({"config": EngineConfig()}, FixedSpy, 10),
+        ({"config": EngineConfig(epsilon=0.03)}, AdaptiveSpy, 50),
+    ):
+        fused_engine = create_engine(
+            object(), SEIRModel(), device="cuda:1", seed=19, **options
+        )
+        assert type(fused_engine) is spy, options
+        assert fused_engine.kwargs["device"] == "cuda:1"
+        assert fused_engine.kwargs["seed"] == 19
+        assert fused_engine.kwargs["steps_per_launch"] == window
 
 
 @pytest.mark.parametrize(

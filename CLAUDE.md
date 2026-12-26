@@ -24,7 +24,7 @@ graph = fs.regular_graph(
     algorithm="circulant",
 )
 model = fs.SEIRModel(beta=0.3)
-config = fs.EngineConfig(epsilon=0.03, tau_max=0.1)
+config = fs.EngineConfig(time_step=0.5)
 trajectory = (
     fs.Simulator(graph, model, device=device, seed=0, config=config)
     .seed_infection(100)
@@ -69,10 +69,10 @@ the outgoing edges of changed nodes. The work is
 Automatic Markovian dispatch is eager on both CPU and CUDA. Exact built-in SIS/SIR can use
 explicit CUDA Graph batching, but that is opt-in through `EngineConfig(execution="cuda_graph")`.
 
-### Renewal SEIR
+### Renewal SEIR with adaptive steps
 
-Renewal execution must choose `tau` from the current state/age rate field. The production
-fused CUDA path is multi-phase:
+Adaptive renewal execution must choose `tau` from the current state/age rate field. The
+production fused CUDA path is multi-phase:
 
 1. Traverse incoming CSR for susceptible pressure, evaluate stable log-normal hazards,
    materialize public current rates, and emit compact maximum-rate partials.
@@ -89,8 +89,9 @@ than silently replace their semantics.
 
 ### Renewal SEIR with fixed steps
 
-`EngineConfig(stepping="fixed")` is an opt-in for the exact built-in `SEIRModel`. Adaptive
-stepping stays the default until the CUDA path has been run and timed on a GPU.
+The exact built-in `SEIRModel` takes fixed steps by default on every device, so that a script
+uses the same method with and without a GPU. `EngineConfig._takes_fixed_steps` holds the
+rule. The README and `results/gpu_review_check/` have the accuracy and timings behind it.
 `renewal_fixed_step.py` states the scheme. Keep these properties, which the tests pin:
 
 - All randomness is drawn in `_draw_future`, when a run starts or its state changes. Steps
@@ -102,7 +103,9 @@ stepping stays the default until the CUDA path has been run and timed on a GPU.
   them, and `Simulator.run` samples them afterwards through `counts_at`.
 - The dose kernel finishes before the expose kernel starts, and no program reads what
   another program of the same launch writes.
-- `EngineConfig` rejects adaptive-only settings instead of ignoring them.
+- `EngineConfig` never ignores an adaptive-only setting: it selects adaptive steps with
+  `stepping="auto"` and is rejected with `stepping="fixed"` or `time_step`. Legacy engine
+  keywords always select adaptive steps.
 - `default_time_step` is one day for the paper's model. A shorter infectious period, faster
   transmission, or more contacts shorten it. Without that, the epidemic curve was off by up to
   2.3% of the population at 64 times the paper's transmission rate. When changing the rule,
@@ -129,6 +132,7 @@ per-replica reductions, and a tiled transition phase.
   steps/windows, not interpolated or backfilled. Fixed steps differ: the run ends at the
   first step at or beyond `T`, and samples are exact.
 - `EngineConfig.batch_steps` is `None` until resolved: 50 adaptive steps, or 10 fixed ones.
+  `epsilon` is `None` too, so that asking for its default of 0.03 selects adaptive steps.
 - `compact=True` requires fused CUDA Graph execution with thread traversal. If traversal is
   `auto`, configuration resolution selects thread. Do not force thread compaction on
   hub-heavy graphs without measuring it against auto/merge.
@@ -174,6 +178,13 @@ let the `tl.static_assert` in `_bernoulli_from_words` enforce it.
 
 ### Behaviour changes and what they do (not) invalidate
 
+- **Fixed steps for SEIR.** Default runs of the exact built-in `SEIRModel` used adaptive steps,
+  as in the paper, and now differ from earlier versions. `stepping="adaptive"`, any
+  adaptive-only setting, or any legacy engine keyword still selects the adaptive engines,
+  whose seeded trajectories are bitwise unchanged. Two things to know when porting code:
+  `Simulator.step()` now covers a day of the paper's model on CPU and ten on CUDA, so set
+  `time_step` and `batch_steps` for finer control; and `engine.state` and `engine.age` are
+  computed on access, so change them through `set_initial_state`, not in place.
 - **Ensemble trajectories: version-dependent, and the A100 baseline is unaffected.** The
   historical packed 64-bit counter collapsed every transition probability to `p * 2**-32`
   *only on the Triton versions that widen the Philox words*. Measured with the historical
@@ -236,9 +247,9 @@ ruff check flashspread tests examples \
 
 For GPU tests, install `.[dev,gpu]` and run `python -m pytest -m gpu`, or submit
 `slurm/run_gpu_validation.sbatch`, which runs the whole `gpu` selection and writes a JSON
-report to shared storage. The latest complete local run collects **485 tests**: the full
-invocation reports **425 passed, 60 skipped**, and `-m "not gpu"` (what CI runs) reports
-**425 passed, 2 skipped, 58 deselected**. Measured on Python 3.12.3, PyTorch 2.16.0+cpu,
+report to shared storage. The latest complete local run collects **495 tests**: the full
+invocation reports **435 passed, 60 skipped**, and `-m "not gpu"` (what CI runs) reports
+**435 passed, 2 skipped, 58 deselected**. Measured on Python 3.12.3, PyTorch 2.16.0+cpu,
 Triton 3.9.0. Quote the environment whenever you quote the counts — the skip total moves
 with Triton and CUDA availability, so a bare number goes stale silently.
 
@@ -283,6 +294,9 @@ Evidence rules:
   each, pinned to `-C a100_80gb`). Each file records the commit, a source digest, the
   environment and clock/throttle samples either side of the timed work, and the harness
   refuses to run against a worktree that does not match HEAD.
+- `results/gpu_review_check/` holds the output of `experiments/gpu_review_check.py`: fixed
+  against adaptive steps, both against exact simulation, and the circulant against a random
+  regular graph.
 - `results/speed_check/` and `logs/a100_final_*.json` are historical measurements from
   older pipelines. Prefer `results/acceptance/`. `logs/` is ignored; never force-add the
   whole directory.

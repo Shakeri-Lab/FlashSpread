@@ -1,16 +1,16 @@
 #!/usr/bin/env python
 """Measure on a GPU what the December 2026 code review could only infer on a CPU.
 
-Five independent parts:
+Five independent parts. The first four are about adaptive steps:
 
   throughput  one engine, one setting, two degree-8 graphs: the circulant used by the
               published benchmarks and a random regular graph
   lag         epidemic timing against exact event-driven simulation, for the default
               ``tau_max=0.1`` and for the former default of 1.0
-  recording   where ``run(until=100)`` really stops and how it samples, with defaults
+  recording   where ``run(until=100)`` really stops and how it samples
   nan         whether a NaN node age is detected or silently ignored
-  stepper     ``EngineConfig(stepping="fixed")``: accuracy against the same exact runs, and
-              wall time to day 80 against the default engine, also on a hub-heavy graph
+  stepper     fixed steps, the default: accuracy against the same exact runs, and wall
+              time to day 80 against adaptive steps, also on a hub-heavy graph
 
 A failing part is reported and does not stop the others. Results are printed and written
 to ``results/gpu_review_check/``.
@@ -21,6 +21,7 @@ to ``results/gpu_review_check/``.
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -41,6 +42,7 @@ from flashspread.engines import create_ensemble_engine  # noqa: E402
 
 DEGREE = 8
 MODEL = dict(beta=0.25, mean_ei=5.0, median_ei=4.0, mean_ir=7.5, median_ir=5.0)
+ADAPTIVE = fs.EngineConfig(stepping="adaptive")
 # (S, E, I, R) fractions of the acceptance harness's early and peak checkpoints.
 PHASES = {"early": (0.98, 0.01, 0.01, 0.0), "peak": (0.45, 0.15, 0.25, 0.15)}
 # Exact event-driven reference: 3,000 runs, N=10,000, random_regular(seed=0), 100 initially
@@ -105,7 +107,7 @@ def part_throughput(device, quick):
         for name, graph in graphs.items():
             traversal = "thread" if device.type == "cuda" else "auto"
             sim = fs.Simulator(graph, fs.SEIRModel(**MODEL), device=device, seed=0,
-                               config=fs.EngineConfig(traversal=traversal))
+                               config=replace(ADAPTIVE, traversal=traversal))
             for phase, state in states.items():
                 seconds = []
                 for _ in range(5 if quick else 25):
@@ -149,7 +151,8 @@ def part_lag(device, quick):
 
 def part_recording(device, quick):
     n = 10_000
-    sim = fs.Simulator(random_regular(n, 0, device), fs.SEIRModel(**MODEL), device=device, seed=0)
+    sim = fs.Simulator(random_regular(n, 0, device), fs.SEIRModel(**MODEL), device=device, seed=0,
+                       config=ADAPTIVE)
     trajectory = sim.seed_infection(100).run(until=100.0, record_every=1.0)
     return {"asked_until": 100.0, "asked_every": 1.0, "steps_per_launch": sim.steps_per_launch,
             "stopped_at": round(float(trajectory.times[-1]), 2), "samples": len(trajectory),
@@ -157,7 +160,8 @@ def part_recording(device, quick):
 
 
 def part_nan(device, quick):
-    sim = fs.Simulator(random_regular(10_000, 0, device), fs.SEIRModel(**MODEL), device=device, seed=0)
+    sim = fs.Simulator(random_regular(10_000, 0, device), fs.SEIRModel(**MODEL), device=device, seed=0,
+                       config=ADAPTIVE)
     sim.seed_infection(100)
     node = int((sim.engine.state == 1).nonzero()[0])
     sim.engine.age[node] = float("nan")
@@ -169,9 +173,8 @@ def part_nan(device, quick):
 
 
 def part_stepper(device, quick):
-    model, config = fs.SEIRModel(**MODEL), fs.EngineConfig(stepping="fixed")
     n, runs = 10_000, 8 if quick else 200
-    sim = fs.Simulator(random_regular(n, 0, device), model, device=device, seed=3, config=config)
+    sim = fs.Simulator(random_regular(n, 0, device), fs.SEIRModel(**MODEL), device=device, seed=3)
     grid = np.arange(0.0, 80.0, 0.1)
     fractions = []
     for run in range(runs):
@@ -190,7 +193,11 @@ def part_stepper(device, quick):
 
 
 def time_to_day_80(device, kind, n, quick):
-    """Wall time of ``run(until=80)`` from 1% exposed on one graph, per kind of step."""
+    """Wall time of ``run(until=80)`` from 1% exposed on one graph, per kind of step.
+
+    ``setup_s`` is the time to set the initial condition, which is not part of ``s``.
+    With fixed steps, all random numbers are drawn there.
+    """
     if kind == "random regular":
         graph = random_regular(n, 1, device)
     else:
@@ -198,16 +205,19 @@ def time_to_day_80(device, kind, n, quick):
     model, row = fs.SEIRModel(**MODEL), {"graph": kind, "nodes": n}
     for stepping in ("adaptive", "fixed"):
         sim = fs.Simulator(graph, model, device=device, seed=0, config=fs.EngineConfig(stepping=stepping))
-        seconds = []
+        seconds, setup = [], []
         for attempt in range(2 if quick else 4):  # the first also warms up
+            entered = time.perf_counter()
             sim.reset(episode=attempt).seed_infection(n // 100)
             sync(device)
             began = time.perf_counter()
             trajectory = sim.run(until=80.0)
             sync(device)
             seconds.append(time.perf_counter() - began)
+            setup.append(began - entered)
         row[stepping] = {"steps": int(sim.engine.total_steps), "s": round(float(np.median(seconds[1:])), 5),
                          "all_s": [round(value, 5) for value in seconds[1:]],
+                         "setup_s": round(float(np.median(setup[1:])), 5),
                          "peak": round(trajectory.peak_infected / n, 4)}
         del sim
     row["speedup"] = round(row["adaptive"]["s"] / row["fixed"]["s"], 1)

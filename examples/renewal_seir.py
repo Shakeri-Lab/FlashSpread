@@ -5,8 +5,8 @@ Unlike a Markovian model, where the transition rate is constant and memoryless,
 the renewal SEIR model uses *age-dependent* hazards for E->I and I->R. That
 captures peaked incubation and recovery timing.
 
-The same example uses the CPU reference path on CPU-only hosts and the fused
-CUDA-Graph path when a supported GPU and the ``gpu`` extra are available.
+The same example runs in PyTorch on CPU-only hosts and with fused kernels in a CUDA
+Graph when a supported GPU and the ``gpu`` extra are available.
 """
 
 import time
@@ -38,15 +38,15 @@ def main():
         device=device,
         algorithm="circulant",
     )
+    # These are the defaults. Set time_step to choose the step yourself, or
+    # stepping="adaptive" to choose every step from the current rates.
     config = fs.EngineConfig(
         backend="auto",
         execution="auto",
         traversal="auto",
         transmission="model",
-        precision="fp32",
-        batch_steps=50,
-        epsilon=0.03,
-        tau_max=0.1,
+        stepping="auto",
+        time_step=None,
     )
     sim = fs.Simulator(
         graph,
@@ -58,7 +58,7 @@ def main():
 
     print(f"  network : {num_nodes} nodes, degree {degree} ({graph.num_edges} directed edges)")
     print(f"  engine  : {type(sim.engine).__name__} on {sim.device}")
-    print(f"  window  : {sim.steps_per_launch} step(s) per call")
+    print(f"  step    : {sim.engine.time_step:g} day, {sim.steps_per_launch} step(s) per call")
     print()
 
     t0 = time.time()
@@ -74,11 +74,7 @@ def main():
     print("=" * 52)
     print(f"  peak infected : {traj.peak_infected} at t={traj.peak_time:.1f}")
     print(f"  attack rate   : {traj.final_attack_rate:.1%}")
-    granularity = "window" if sim.steps_per_launch > 1 else "internal step"
-    print(
-        f"  end time      : {traj.times[-1]:.1f}  "
-        f"(first {granularity} at/past {target_time:.1f})"
-    )
+    print(f"  end time      : {traj.times[-1]:.1f}  (first step at/past {target_time:.1f})")
     print(f"  wall clock    : {elapsed:.2f}s")
 
     # Population must be conserved at every recorded sample.
