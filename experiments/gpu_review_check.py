@@ -10,7 +10,7 @@ Five independent parts:
   recording   where ``run(until=100)`` really stops and how it samples, with defaults
   nan         whether a NaN node age is detected or silently ignored
   stepper     ``EngineConfig(stepping="fixed")``: accuracy against the same exact runs, and
-              wall time to day 80 against the default engine
+              wall time to day 80 against the default engine, also on a hub-heavy graph
 
 A failing part is reported and does not stop the others. Results are printed and written
 to ``results/gpu_review_check/``.
@@ -183,12 +183,19 @@ def part_stepper(device, quick):
     accuracy = {"time_step": sim.engine.time_step, "runs": runs, "steps": sim.engine.total_steps,
                 **against_exact(values)}
     sizes = (20_000,) if quick else (10_000, 1_000_000, 10_000_000)
-    return {"accuracy": accuracy, "time_to_day_80": [time_to_day_80(device, n, quick) for n in sizes]}
+    cases = [("random regular", size) for size in sizes]
+    cases.append(("hub-heavy", 20_000 if quick else 1_000_000))
+    return {"accuracy": accuracy,
+            "time_to_day_80": [time_to_day_80(device, kind, size, quick) for kind, size in cases]}
 
 
-def time_to_day_80(device, n, quick):
-    """Wall time of ``run(until=80)`` from 1% exposed on one random graph, per kind of step."""
-    graph, model, row = random_regular(n, 1, device), fs.SEIRModel(**MODEL), {"nodes": n}
+def time_to_day_80(device, kind, n, quick):
+    """Wall time of ``run(until=80)`` from 1% exposed on one graph, per kind of step."""
+    if kind == "random regular":
+        graph = random_regular(n, 1, device)
+    else:
+        graph = fs.barabasi_albert(n, DEGREE // 2, seed=1, device=device).csr
+    model, row = fs.SEIRModel(**MODEL), {"graph": kind, "nodes": n}
     for stepping in ("adaptive", "fixed"):
         sim = fs.Simulator(graph, model, device=device, seed=0, config=fs.EngineConfig(stepping=stepping))
         seconds = []
@@ -200,6 +207,7 @@ def time_to_day_80(device, n, quick):
             sync(device)
             seconds.append(time.perf_counter() - began)
         row[stepping] = {"steps": int(sim.engine.total_steps), "s": round(float(np.median(seconds[1:])), 5),
+                         "all_s": [round(value, 5) for value in seconds[1:]],
                          "peak": round(trajectory.peak_infected / n, 4)}
         del sim
     row["speedup"] = round(row["adaptive"]["s"] / row["fixed"]["s"], 1)
