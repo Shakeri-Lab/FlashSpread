@@ -7,6 +7,9 @@ their outgoing frontier on the GPU: O(N + sum frontier degrees).
 
 The CPU path is a correctness reference. CUDA uses FlashNeighbor for dense
 rebuilds and a Triton frontier kernel for weighted sparse propagation.
+
+:func:`choose_leap` states how long a leap is, and how the built-in models make up for
+rates that stay the same during a leap.
 """
 
 import math
@@ -38,6 +41,67 @@ from ..utils import (
 _MARKOV_NODE_BLOCK = 128
 _MARKOV_REDUCTION_BLOCK = 1024
 _MAX_CAPTURED_MARKOV_STEPS = 4096
+# ``theta`` limits the events of a leap to this share of the population, and to this many
+# times that share of the infected nodes.
+_INFECTED_FACTOR = 10.0
+
+
+def builtin_recovery_rate(model) -> float | None:
+    """Recovery rate of the exact built-in SIS and SIR models, None for all others."""
+    from ..config import supports_builtin_markovian
+
+    kind = supports_builtin_markovian(model)
+    if kind is None:
+        return None
+    return float(model.delta if kind == "sis" else model.gamma)
+
+
+def choose_leap(
+    total_rate: torch.Tensor,
+    max_rate: torch.Tensor,
+    infected: torch.Tensor,
+    num_nodes: int,
+    *,
+    max_prob: float,
+    theta: float,
+    tau_min: float,
+    tau_max: float,
+    recovery_rate: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Length of a leap, the time a source sheds during it, and the time that passes.
+
+    Rates stay the same during a leap. It is therefore short enough that at most
+    ``theta`` times the number of nodes change on average, and at most ten times that share
+    of the infected nodes, so that an outbreak that is still small gets short leaps too. No
+    node changes with a probability above ``max_prob``.
+
+    Two effects of a leap have a known size in SIS and SIR models, given by their
+    ``recovery_rate``:
+
+    - A source may recover during a leap ``h``. It sheds for ``(1 - exp(-r h)) / r`` on
+      average, so infection rates act for that long. Otherwise each source would infect too
+      many others.
+    - Whoever is infected during a leap starts to shed at its end, half a leap late on
+      average. The next generation, and all after it, would be late too. If each source
+      infects ``x`` others in a leap, the present number of sources would have done so
+      without that delay in ``h log(1 + x) / x``, and this is the time that passes.
+
+    Custom models may have other transitions, so for them all three are the leap.
+    """
+    sources = infected.clamp(min=1.0)
+    target_events = theta * (_INFECTED_FACTOR * sources).clamp(max=float(num_nodes))
+    leap = (target_events / total_rate).clamp(min=tau_min)
+    leap = torch.minimum(leap, -math.log1p(-max_prob) / max_rate).clamp(max=tau_max)
+    leap = torch.where(total_rate > 0.0, leap, tau_max)
+    if recovery_rate is None:
+        return leap, leap, leap
+    shedding = leap
+    if recovery_rate > 0.0:
+        shedding = -torch.expm1(-recovery_rate * leap) / recovery_rate
+    infections = (total_rate - recovery_rate * infected).clamp(min=0.0) * shedding
+    growth = infections / sources
+    slower = torch.where(growth > 0.0, torch.log1p(growth) / growth, 1.0)
+    return leap, shedding, leap * slower
 
 
 def _reduction_level_sizes(num_values: int) -> tuple[int, ...]:
@@ -92,7 +156,8 @@ class MarkovianEngine:
             model: Compartmental model (e.g., SISModel, SIRModel).
             device: PyTorch device.
             max_prob: Maximum transition probability per step.
-            theta: Target fraction of nodes transitioning per step.
+            theta: Largest expected number of transitions per step, as a fraction
+                of all nodes and, times ten, of the infected ones.
             tau_min: Preferred time-step floor. The ``max_prob`` safety bound
                 overrides it when necessary.
             tau_max: Maximum time step.
@@ -161,18 +226,13 @@ class MarkovianEngine:
         # PyTorch path so no capability is lost.
         from ..config import supports_builtin_markovian
 
-        self._builtin_gpu_kind = (
-            None if self._cpu_fallback else supports_builtin_markovian(model)
-        )
+        kind = supports_builtin_markovian(model)
+        self._recovery_rate = builtin_recovery_rate(model)
+        self._builtin_gpu_kind = None if self._cpu_fallback else kind
         if self._builtin_gpu_kind is not None:
-            recovery_rate = (
-                float(model.delta)
-                if self._builtin_gpu_kind == "sis"
-                else float(model.gamma)
-            )
             validate_fp32_control("model.beta", model.beta, nonnegative=True)
             validate_fp32_control(
-                "model recovery rate", recovery_rate, nonnegative=True
+                "model recovery rate", self._recovery_rate, nonnegative=True
             )
             validate_fp32_control(
                 "theta * num_nodes", self.theta * self.num_nodes, positive=True
@@ -263,14 +323,19 @@ class MarkovianEngine:
                 torch.zeros(size, device=self.device, dtype=torch.float32)
                 for size in partial_sizes
             ]
+            self._infected_levels = [
+                torch.zeros(size, device=self.device, dtype=torch.int32)
+                for size in partial_sizes
+            ]
             self._event_count_levels = [
                 torch.zeros(size, device=self.device, dtype=torch.int64)
                 for size in partial_sizes
             ]
             self._total_rate_device = self._rate_sum_levels[-1]
             self._max_rate_device = self._rate_max_levels[-1]
-            self._tau_device = torch.tensor(
-                self.tau_max, device=self.device, dtype=torch.float32
+            # What choose_leap returns, computed on the device.
+            self._leap_device = torch.full(
+                (3,), self.tau_max, device=self.device, dtype=torch.float32
             )
             self._rng_seed_device = torch.tensor(
                 [signed_int64(self._seed)], device=self.device, dtype=torch.int64
@@ -280,23 +345,22 @@ class MarkovianEngine:
             )
             self._event_count_device = self._event_count_levels[-1]
             self._probability_scale = -math.log1p(-self.max_prob)
-            self._target_events = self.theta * self.num_nodes
             # Snapshot both rate parameters. Reading model.beta at every launch
             # made mutating it silently take effect -- bypassing the validation
             # above -- while a mutated recovery rate was silently ignored, so the
             # documented "parameters are copied at construction" contract held
             # for one parameter and not the other.
-            self._recovery_rate = recovery_rate
             self._beta = float(model.beta)
             self._state_s = int(model.susceptible)
             self._state_i = int(model.infected)
         else:
             self._rate_sum_levels = None
             self._rate_max_levels = None
+            self._infected_levels = None
             self._event_count_levels = None
             self._total_rate_device = None
             self._max_rate_device = None
-            self._tau_device = None
+            self._leap_device = None
             self._rng_seed_device = None
             self._step_id_device = None
             self._event_count_device = None
@@ -343,10 +407,11 @@ class MarkovianEngine:
             for buffer in (
                 *self._rate_sum_levels,
                 *self._rate_max_levels,
+                *self._infected_levels,
                 *self._event_count_levels,
             ):
                 buffer.zero_()
-            self._tau_device.fill_(self.tau_max)
+            self._leap_device.fill_(self.tau_max)
             self._rng_seed_device.fill_(signed_int64(eff_seed))
             self._step_id_device.zero_()
             self._event_count_device.zero_()
@@ -431,6 +496,7 @@ class MarkovianEngine:
             rates_ptr=self.rates,
             total_rate_ptr=self._rate_sum_levels[0],
             max_rate_ptr=self._rate_max_levels[0],
+            infected_ptr=self._infected_levels[0],
             beta=self._beta,
             recovery_rate=self._recovery_rate,
             N=self.num_nodes,
@@ -446,8 +512,10 @@ class MarkovianEngine:
             _markov_reduce_rate_partials_kernel[(output_sum.numel(),)](
                 input_sum_ptr=input_sum,
                 input_max_ptr=input_max,
+                input_infected_ptr=self._infected_levels[level],
                 output_sum_ptr=output_sum,
                 output_max_ptr=output_max,
+                output_infected_ptr=self._infected_levels[level + 1],
                 N=input_sum.numel(),
                 BLOCK_SIZE=_MARKOV_REDUCTION_BLOCK,
                 num_warps=8,
@@ -510,20 +578,26 @@ class MarkovianEngine:
             self.total_steps += 1
             return self.tau_max, 0
 
-        # Tau selection: bound expected events and max probability
-        probability_bound = -math.log1p(-self.max_prob) / max_rate
-        tau = min(
-            max(
-                self.theta * self.num_nodes / total_rate,
-                self.tau_min,
+        sources = torch.zeros_like(self.state, dtype=torch.bool)
+        for state_idx in self.inducer_states:
+            sources |= self.state == state_idx
+        values = (total_rate, max_rate, float(sources.sum()))
+        leap, shedding, passed = map(
+            float,
+            choose_leap(
+                *torch.tensor(values, dtype=torch.float64).unbind(),
+                self.num_nodes,
+                max_prob=self.max_prob,
+                theta=self.theta,
+                tau_min=self.tau_min,
+                tau_max=self.tau_max,
+                recovery_rate=self._recovery_rate,
             ),
-            probability_bound,
-            self.tau_max,
         )
-        validate_fp32_control("selected tau", tau, positive=True)
+        validate_fp32_control("selected tau", passed, positive=True)
 
         # Compute transition probabilities
-        probs = -torch.expm1(-self.rates * tau)
+        probs = -torch.expm1(-self.rates * torch.where(sources, leap, shedding))
 
         # Sample transitions (Poisson -> clamp to binary)
         rand = torch.empty(
@@ -552,10 +626,10 @@ class MarkovianEngine:
             # Sparse update of influence and rates
             self._sparse_update(changed_idx, old_changed_state)
 
-        self.current_time += tau
+        self.current_time += passed
         self.total_events += num_events
         self.total_steps += 1
-        return tau, num_events
+        return passed, num_events
 
     def _step_builtin_gpu(self) -> Tuple[float, int]:
         """Fixed-shape SIS/SIR step with device reductions and fused frontier."""
@@ -563,13 +637,13 @@ class MarkovianEngine:
         with torch.cuda.device(self.device):
             self._event_count_levels[0].zero_()
             self._launch_builtin_step(
-                elapsed_ptr=self._tau_device,
+                elapsed_ptr=self._leap_device,
                 accumulate_time=False,
                 accumulate_events=False,
                 rebuild_influence=rebuild,
             )
             self._reduce_builtin_event_counts()
-            tau = float(self._tau_device.item())
+            tau = float(self._leap_device[2].item())
             num_events = int(self._event_count_device.item())
 
         # Bound atomic accumulation drift with a deterministic cadence. This
@@ -608,10 +682,13 @@ class MarkovianEngine:
         _markov_finalize_tau_kernel[(1,)](
             total_rate_ptr=self._total_rate_device,
             max_rate_ptr=self._max_rate_device,
-            tau_ptr=self._tau_device,
+            infected_ptr=self._infected_levels[-1],
+            leap_ptr=self._leap_device,
             elapsed_ptr=elapsed_ptr,
             step_id_ptr=self._step_id_device,
-            target_events=self._target_events,
+            recovery_rate=self._recovery_rate,
+            events_per_step=self.theta * self.num_nodes,
+            events_per_infected=self.theta * _INFECTED_FACTOR,
             probability_scale=self._probability_scale,
             tau_min=self.tau_min,
             tau_max=self.tau_max,
@@ -628,7 +705,7 @@ class MarkovianEngine:
             col_ind_ptr=self.outgoing_graph.col_ind,
             weights_ptr=self.outgoing_graph.weights_storage,
             influence_ptr=self.influence,
-            tau_ptr=self._tau_device,
+            leap_ptr=self._leap_device,
             rng_seed_ptr=self._rng_seed_device,
             step_id_ptr=self._step_id_device,
             event_count_ptr=self._event_count_levels[0],

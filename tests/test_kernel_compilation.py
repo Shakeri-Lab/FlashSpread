@@ -1,4 +1,4 @@
-"""Compile the fixed-step kernels down to GPU binaries, on a machine without a GPU.
+"""Compile kernels down to GPU binaries, on a machine without a GPU.
 
 The Triton interpreter runs kernels as Python. It accepts code that the compiler rejects,
 such as a reference to a global variable. Triton brings its own compiler for NVIDIA GPUs, so
@@ -13,16 +13,21 @@ import pytest
 pytest.importorskip("triton", reason="compiling kernels needs Triton")
 
 from flashspread.core import flash_fixed_step_kernel as kernels  # noqa: E402
+from flashspread.core import flash_markovian as markovian  # noqa: E402
 
 POINTERS = {
-    "*fp32": "latent infectious infected_at origin window weight times",
-    "*fp64": "laws ndtri_table",
-    "*i64": "key order_key",
-    "*i32": "threshold step counter row source list reached numbers places",
+    "*fp32": "latent infectious infected_at origin window weight times "
+             "influence rates total_rate max_rate leap weights "
+             "input_sum input_max output_sum output_max",
+    "*fp64": "laws ndtri_table elapsed",
+    "*i64": "key order_key rng_seed step_id event_count",
+    "*i32": "threshold step counter row source list reached numbers places "
+            "state infected input_infected output_infected row_ptr col_ind",
 }
 TYPES = {f"{name}_ptr": kind for kind, names in POINTERS.items() for name in names.split()}
 TYPES.update(dict.fromkeys(
-    ("time_step", "beta", "mu", "sigma", "rate_unit", "rate_scale"), "fp32"
+    "time_step beta mu sigma rate_unit rate_scale recovery_rate events_per_step "
+    "events_per_infected probability_scale tau_min tau_max".split(), "fp32"
 ))
 
 
@@ -48,9 +53,23 @@ def _variants():
                    kernels._fixed_step_screen_kernel, dict(mode, THEN=then, **shape), False)
         constants = dict(mode, ENTRIES=128, EDGES=8)
         yield f"solve, {name}", kernels._fixed_step_solve_kernel, constants, False
+    block = dict(STATE_S=0, STATE_I=1, BLOCK_SIZE=128)
+    yield "Markovian rates", markovian._markov_rate_reduce_kernel, block, True
+    constants = dict(BLOCK_SIZE=1024)
+    yield ("Markovian reduction", markovian._markov_reduce_rate_partials_kernel,
+           constants, True)
+    for flag in (0, 1):
+        yield (f"Markovian leap, {flag}", markovian._markov_finalize_tau_kernel,
+               dict(ACCUMULATE_TIME=flag), True)
+        constants = dict(block, STATE_R=0 if flag else 2, MODEL_SIS=flag, HAS_WEIGHTS=bool(flag),
+                         ACCUMULATE_EVENTS=flag, PROPAGATE_INFLUENCE=1)
+        yield (f"Markovian transitions, {flag}", markovian._markov_transition_frontier_kernel,
+               constants, True)
 
 
-@pytest.mark.parametrize("group", ["draw", "seed", "count", "commit", "screen", "solve"])
+@pytest.mark.parametrize(
+    "group", ["draw", "seed", "count", "commit", "screen", "solve", "Markovian"]
+)
 def test_kernels_compile_for_a_gpu(group):
     compiler = pytest.importorskip("triton.compiler")
     target = pytest.importorskip("triton.backends.compiler").GPUTarget("cuda", 80, 32)

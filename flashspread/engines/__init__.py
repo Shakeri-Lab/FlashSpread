@@ -122,7 +122,7 @@ RENEWAL_DEFAULTS = {
 
 MARKOVIAN_DEFAULTS = {
     "max_prob": 0.1,   # Maximum transition probability per step
-    "theta": 0.01,     # Target fraction of nodes transitioning
+    "theta": 0.01,     # Largest expected share of nodes that change in a leap
     "tau_max": 1.0,    # Maximum time step
     "steps_per_launch": 50,  # Explicit CUDA Graph batch size
 }
@@ -409,7 +409,8 @@ def create_markovian_engine(
         model: Markovian compartmental model (e.g., SISModel, SIRModel)
         device: PyTorch device (default: "cuda")
         max_prob: Maximum allowed transition probability per step.
-        theta: Target fraction of nodes transitioning in a step.
+        theta: Largest expected number of transitions in a step, as a fraction of
+            all nodes and, times ten, of the infected ones.
         tau_min: Preferred time-step floor; ``max_prob`` takes precedence.
         tau_max: Maximum time step.
         seed: Base random seed. ``None`` draws a fresh one, reported by the

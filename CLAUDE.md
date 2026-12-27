@@ -65,6 +65,11 @@ evaluates rates and samples events over all `N` nodes, then propagates influence
 the outgoing edges of changed nodes. The work is
 `O(N + sum(deg_out(v) for v in changed_frontier))`, not sparse `O(K)`.
 
+`choose_leap` in `engines/markovian.py` states how long a leap is and how SIS and SIR make up
+for rates that are frozen during it. The CPU path and the adaptive ensembles call it, and
+`_markov_finalize_tau_kernel` must follow it. `step()` returns the time that passes, which is a
+little shorter than the leap while an outbreak grows.
+
 Automatic Markovian dispatch is eager on both CPU and CUDA. Exact built-in SIS/SIR can use
 explicit CUDA Graph batching, but that is opt-in through `EngineConfig(execution="cuda_graph")`.
 
@@ -210,6 +215,10 @@ let the `tl.static_assert` in `_bernoulli_from_words` enforce it.
   computed on access, so change them through `set_initial_state`, not in place.
 - **Exact infection times.** Version 2 solves for infection times where version 1 interpolated,
   takes longer steps, and chooses other initial nodes. All seeded fixed-step results differ.
+- **SIS and SIR leaps.** Version 1 limited the events of a leap only to 1% of all nodes, so
+  small outbreaks grew too slowly: with ten infected nodes the rise came up to 0.9 time units
+  late at 200,000 nodes. Leaps now also depend on the infected count, and two known errors
+  of a leap are corrected. All seeded SIS and SIR results differ from version 1.
 - **Ensemble trajectories: version-dependent, and the A100 baseline is unaffected.** The
   historical packed 64-bit counter collapsed every transition probability to `p * 2**-32`
   *only on the Triton versions that widen the Philox words*. Measured with the historical

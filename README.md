@@ -329,6 +329,15 @@ state changes, the engine updates influence by traversing the outgoing edges of 
 frontier `F`. Its per-leap work is therefore
 `O(N + sum(deg_out(v) for v in F))`, not sparse `O(|F|)`.
 
+Rates stay the same during a leap. A leap is therefore so short that on average at most 1% of
+all nodes and 10% of the infected ones change (`theta`), and no node changes with a probability
+above `max_prob`. Two effects of a leap have a known size, and SIS and SIR runs correct for
+them: a source that recovers during a leap infects others only until then, and nodes infected
+during a leap start to infect half a leap late on average, which would delay every later
+generation too. With 1,000 nodes, eight neighbors each on average, and ten infected nodes at the
+start, the mean of many runs stayed within 0.4% of the population of exact simulation at all
+times, and inside the central half of the exact runs.
+
 ### Renewal family with adaptive steps
 
 Renewal hazards change with compartment age, so adaptive steps need rates evaluated from the
@@ -386,7 +395,7 @@ and transition hooks.
 [Fixed steps](#fixed-and-adaptive-steps) shift a few infection times slightly, but lose none.
 Adaptive Bernoulli tau-leaping is an approximation to the continuous-time process.
 `epsilon` controls the renewal per-step hazard scale; `max_prob` and `theta` control
-Markovian adaptation; `tau_max` caps one internal leap.
+[Markovian leaps](#markovian-family); `tau_max` caps one internal leap.
 Validate tolerance sensitivity and agreement with an exact reference for the model and
 observable of interest. No universal error floor is claimed for the current-rate
 implementation.
