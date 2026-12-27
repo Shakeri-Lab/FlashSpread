@@ -80,6 +80,75 @@ def default_time_step(model) -> float:
     return 2.0 ** math.floor(math.log2(quantile) + 1e-6)
 
 
+def stream_keys(seed: int, episode: int = 0, redraw: int = 0) -> tuple[int, int]:
+    """Keys of a run's thresholds and holding times and of its random node order.
+
+    ``redraw`` counts the changes made during the run. Draws made then have keys of their
+    own, even if the seed is the same.
+    """
+    stream = offset_seed(seed, episode, name="episode")
+    draws = splitmix64_word(offset_seed(project_seed(stream, FIXED_STEP_DOMAIN), redraw))
+    return signed_int64(draws), signed_int64(project_seed(stream, INITIAL_CONDITION_DOMAIN))
+
+
+def uniform_draws(nodes: torch.Tensor, key) -> list[torch.Tensor]:
+    """Uniform numbers for the threshold, latent, and infectious period of each node.
+
+    They depend on the key, the node's number, and the purpose, and on nothing else.
+    ``nodes`` and ``key`` may be tensors of any shapes that fit together.
+    """
+    counter = nodes * STREAM_STRIDE + key
+    return [
+        _splitmix_uniform_(counter, torch.empty_like(counter, dtype=torch.float64))
+        for _ in range(3)
+    ]
+
+
+def _thresholds(uniform: torch.Tensor) -> torch.Tensor:
+    """Exp(1) thresholds in units of dose."""
+    return torch.ceil(-torch.log(uniform) * DOSE_UNITS).to(torch.int32)
+
+
+def draw_open_times(uniforms, infected_at, latent, infectious, now: float, laws):
+    """Draw whatever is still open for each node, given its past.
+
+    A holding time under way is drawn given how long it has lasted, and one that is over
+    stays. Thresholds have no memory, so a susceptible node gets a fresh one. Returns the
+    thresholds, latent periods, and infectious periods.
+    """
+    after = float(np.nextafter(np.float32(now), np.float32(np.inf)))
+
+    def redraw(lasts, since, uniform, law) -> torch.Tensor:
+        over = since + lasts <= now
+        underway = (since <= now) & ~over
+        since = since.double()
+        fresh = _holding_times(uniform, torch.where(underway, now - since, 0.0), *law).float()
+        # In fp32 too, what is still open ends after the present.
+        shortest = (after - since).float()
+        shortest = torch.nextafter(shortest, torch.full_like(shortest, math.inf))
+        fresh = torch.where(underway, torch.maximum(fresh, shortest), fresh)
+        return torch.where(over, lasts, fresh)
+
+    threshold = _thresholds(uniforms[0])
+    threshold.masked_fill_(torch.isfinite(infected_at), 0)
+    return (
+        threshold,
+        redraw(latent, infected_at, uniforms[1], laws[0]),
+        redraw(infectious, infected_at + latent, uniforms[2], laws[1]),
+    )
+
+
+def initial_times(state: torch.Tensor, age: torch.Tensor, now: float):
+    """When each node was infected, and how long it spent in E and I, as far as is known.
+
+    A node in I or R gets the same entry time for its earlier transitions. A holding time
+    that is not over yet is infinite; :func:`draw_open_times` fills it in.
+    """
+    infected_at = torch.where(state >= 1, now - age, math.inf)
+    latent = torch.where(state >= 2, 0.0, math.inf).to(infected_at)
+    return infected_at, latent, torch.where(state >= 3, 0.0, math.inf).to(infected_at)
+
+
 def _log_normal(uniform, mu: float, sigma: float) -> torch.Tensor:
     """Log-normal holding times, longest for the smallest uniform numbers."""
     return torch.exp(mu - sigma * torch.special.ndtri(uniform))
@@ -213,11 +282,9 @@ class RenewalEngineFixedStep:
         ``episode=k`` selects an independent random stream derived from the base seed;
         ``None`` and 0 both repeat the base stream.
         """
-        self._use_streams(
-            offset_seed(self._seed, 0 if episode is None else episode, name="episode")
-        )
         self._now = 0.0
-        self._num_redraws = 0
+        self._episode = 0 if episode is None else episode
+        self._stream, self._num_redraws, self._num_seeded = self._seed, 0, 0
         #: Internal steps taken so far, including the one ahead of the clock.
         self.total_steps = 0
         self._start_over()
@@ -226,79 +293,40 @@ class RenewalEngineFixedStep:
     def reseed(self, seed: int) -> None:
         """Redraw everything that has not happened yet from the streams of ``seed``."""
         self._seed = normalize_seed(seed)
-        self._use_streams(self._seed)
+        self._stream, self._episode, self._num_seeded = self._seed, 0, 0
         self._interrupt()
         self._draw_future()
         self._restart()
 
-    def _use_streams(self, seed: int) -> None:
-        self._stream_seed = seed
-        self._num_seeded = 0
-
-    def _draw_key(self) -> int:
-        """Key of the thresholds and holding times, as a signed 64-bit word.
-
-        Draws made during a run have keys of their own, even if the seed is the same.
-        """
-        seed = offset_seed(
-            project_seed(self._stream_seed, FIXED_STEP_DOMAIN), self._num_redraws
-        )
-        return signed_int64(splitmix64_word(seed))
+    def _keys(self) -> tuple[int, int]:
+        return stream_keys(self._stream, self._episode, self._num_redraws)
 
     def _uniform_draws(self, nodes: torch.Tensor | None = None) -> list[torch.Tensor]:
-        """Uniform numbers for the threshold, latent, and infectious period of each node.
-
-        They depend on the key, the node's number, and the purpose, and on nothing else.
-        """
         if nodes is None:
             nodes = torch.arange(self.num_nodes, device=self.device)
             nodes = nodes if self._numbers is None else self._numbers.to(torch.int64)
-        counter = nodes * STREAM_STRIDE + self._draw_key()
-        return [
-            _splitmix_uniform_(counter, torch.empty_like(counter, dtype=torch.float64))
-            for _ in range(3)
-        ]
-
-    @staticmethod
-    def _thresholds(uniform: torch.Tensor) -> torch.Tensor:
-        """Exp(1) thresholds in units of dose."""
-        return torch.ceil(-torch.log(uniform) * DOSE_UNITS).to(torch.int32)
+        return uniform_draws(nodes, self._keys()[0])
 
     def _start_over(self) -> None:
         """Make everyone susceptible, with new random numbers."""
         self._infected_at.fill_(math.inf)
         threshold, latent, infectious = self._uniform_draws()
-        self._threshold.copy_(self._thresholds(threshold))
+        self._threshold.copy_(_thresholds(threshold))
         self._latent.copy_(_log_normal(latent, *self._latent_law))
         self._infectious.copy_(_log_normal(infectious, *self._infectious_law))
 
     def _draw_future(self) -> None:
-        """Draw whatever is still open for each node, given its past.
-
-        A holding time under way is drawn given how long it has lasted, and one that is over
-        stays. Thresholds have no memory, so a susceptible node gets a fresh one.
-        """
-        now = self._clock()
-        after = float(np.nextafter(np.float32(now), np.float32(np.inf)))
-
-        def redraw(lasts, since, uniform, law) -> torch.Tensor:
-            over = since + lasts <= now
-            underway = (since <= now) & ~over
-            since = since.double()
-            fresh = _holding_times(uniform, torch.where(underway, now - since, 0.0), *law)
-            # In fp32 too, what is still open ends after the present.
-            shortest = torch.nextafter((after - since).float(), torch.full_like(lasts, math.inf))
-            fresh = torch.where(underway, torch.maximum(fresh.float(), shortest), fresh.float())
-            return torch.where(over, lasts, fresh)
-
-        threshold, latent, infectious = self._uniform_draws()
-        infectious_at = self._infected_at + self._latent
-        self._infectious.copy_(
-            redraw(self._infectious, infectious_at, infectious, self._infectious_law)
+        """Draw whatever has not happened yet, given each node's past."""
+        drawn = draw_open_times(
+            self._uniform_draws(),
+            self._infected_at,
+            self._latent,
+            self._infectious,
+            self._clock(),
+            (self._latent_law, self._infectious_law),
         )
-        self._latent.copy_(redraw(self._latent, self._infected_at, latent, self._latent_law))
-        self._threshold.copy_(self._thresholds(threshold))
-        self._threshold.masked_fill_(torch.isfinite(self._infected_at), 0)
+        for times, values in zip((self._threshold, self._latent, self._infectious), drawn):
+            times.copy_(values)
 
     # ---- initial conditions ------------------------------------------------
     def seed_infection(self, num_infected: int, state: int | None = None) -> None:
@@ -323,24 +351,15 @@ class RenewalEngineFixedStep:
 
     def _seed_nodes(self, first: int, count: int, state: int) -> None:
         """Move ``count`` nodes into ``state``, from entry ``first`` of the random order."""
-        nodes = random_nodes(
-            project_seed(self._stream_seed, INITIAL_CONDITION_DOMAIN),
-            self.num_nodes,
-            first,
-            count,
-            device=self.device,
-        )
-        draws = self._uniform_draws(nodes) if self._now > 0.0 else None
+        nodes = random_nodes(self._keys()[1], self.num_nodes, first, count, device=self.device)
+        # These nodes may have used their random numbers already, or drawn them given an age.
+        threshold, latent, infectious = self._uniform_draws(nodes)
         if self._places is not None:
             nodes = self._places[nodes].to(torch.int64)
-        if draws is not None:  # These nodes may have used their random numbers already.
-            threshold, latent, infectious = draws
-            self._threshold[nodes] = self._thresholds(threshold)
-            self._latent[nodes] = _log_normal(latent, *self._latent_law).float()
-            self._infectious[nodes] = _log_normal(infectious, *self._infectious_law).float()
+        self._threshold[nodes] = 0 if state else _thresholds(threshold)
+        self._latent[nodes] = _log_normal(latent, *self._latent_law).float()
+        self._infectious[nodes] = _log_normal(infectious, *self._infectious_law).float()
         self._infected_at[nodes] = self._clock() if state else math.inf
-        if state:
-            self._threshold[nodes] = 0
         # A node placed in I or R has spent no time in the compartments before.
         if state >= 2:
             self._latent[nodes] = 0.0
@@ -362,12 +381,10 @@ class RenewalEngineFixedStep:
         age = torch.zeros_like(self._latent) if age is None else age
         if self._numbers is not None:
             state, age = state[self._numbers], age[self._numbers]
-        entered = self._clock() - age
         self._interrupt()
-        self._infected_at.copy_(torch.where(state >= 1, entered, math.inf))
-        # Until they are drawn, mark which holding times are over and which are not.
-        self._latent.copy_(torch.where(state >= 2, 0.0, math.inf))
-        self._infectious.copy_(torch.where(state >= 3, 0.0, math.inf))
+        known = initial_times(state, age, self._clock())
+        for times, values in zip((self._infected_at, self._latent, self._infectious), known):
+            times.copy_(values)
         self._draw_future()
         self._restart()
 
@@ -408,6 +425,15 @@ class RenewalEngineFixedStep:
         if not target_time > self._now:
             return
         self.graph._assert_unchanged(self._graph_signature, owner=type(self).__name__)
+        steps = self._steps_until(target_time)
+        if steps > self._steps_from_origin:
+            self._launch(self._steps_from_origin, steps)
+            self.total_steps += steps - self._steps_from_origin
+            self._steps_from_origin = steps
+        self._now = target_time
+
+    def _steps_until(self, target_time: float) -> int:
+        """Steps to compute, from the last restart, to know everything up to a time."""
         if target_time / self._time_step > _MAX_STEPS:
             raise OverflowError(
                 f"fixed stepping stops at {_MAX_STEPS} steps, where fp32 event times "
@@ -416,12 +442,7 @@ class RenewalEngineFixedStep:
         steps = max(1, math.ceil((target_time - self._origin) / self._time_step - 1e-6))
         while self._bound(steps) < _fp32(target_time):
             steps += 1
-        steps += 1  # One step ahead, so that everything up to target_time is final.
-        if steps > self._steps_from_origin:
-            self._launch(self._steps_from_origin, steps)
-            self.total_steps += steps - self._steps_from_origin
-            self._steps_from_origin = steps
-        self._now = target_time
+        return steps + 1  # Results become final one step later.
 
     def _bound(self, step: int) -> float:
         """Start of internal step ``step``, computed as the kernels compute it."""
@@ -674,17 +695,14 @@ class RenewalEngineFixedStep:
         times = torch.as_tensor(times, dtype=torch.float64, device="cpu").reshape(-1)
         if not bool(((times >= 0.0) & (times <= self._now)).all()):
             raise ValueError(f"times must be between 0 and {self._now}")
-        reached = self._reached(times.to(torch.float32)).cpu().to(torch.int64)
-        infected, infectious, recovered = reached.unbind(1)
-        return torch.stack(
-            (
-                self.num_nodes - infected,
-                infected - infectious,
-                infectious - recovered,
-                recovered,
-            ),
-            dim=1,
-        )
+        return self._compartments(self._reached(times.to(torch.float32)))
+
+    def _compartments(self, reached: torch.Tensor) -> torch.Tensor:
+        """Counts per compartment on the host, from the nodes that have entered E, I, and R."""
+        infected, infectious, recovered = reached.cpu().to(torch.int64).unbind(-1)
+        susceptible = self.num_nodes - infected
+        counts = susceptible, infected - infectious, infectious - recovered, recovered
+        return torch.stack(counts, dim=-1)
 
     def _reached(self, times: torch.Tensor) -> torch.Tensor:
         """Number of nodes that have entered E, I, and R by each of ``times``."""
@@ -771,17 +789,9 @@ class RenewalEngineFixedStepFused(RenewalEngineFixedStep):
     def _allocate(self) -> None:
         from ._fixed_step_batch import FixedStepBatch, Process
 
-        process = Process(
-            beta=self._beta,
-            latent_law=self._latent_law,
-            infectious_law=self._infectious_law,
-            age_dependent=self._age_dependent,
-            time_step=self._length,
-            rate_unit=self._rate_unit,
-        )
         self._batch = batch = FixedStepBatch(
             self.graph,
-            process,
+            Process.of(self),
             traversal=self.csr_strategy,
             window=self.steps_per_launch if self._use_cuda_graph else 0,
         )
@@ -791,14 +801,18 @@ class RenewalEngineFixedStepFused(RenewalEngineFixedStep):
         self.csr_strategy = "thread" if self._numbers is None else "degree"
 
     def _start_over(self) -> None:
-        self._batch.draw([self._draw_key()])
+        self._batch.draw([self._keys()[0]])
+        self._untouched = True
+
+    def _draw_future(self) -> None:
+        super()._draw_future()
+        self._untouched = False
 
     def _seed_nodes(self, first: int, count: int, state: int) -> None:
-        if self._now > 0.0:
-            super()._seed_nodes(first, count, state)
+        if self._now == 0.0 and self._untouched:
+            self._batch.seed([self._keys()[1]], first, count, state)
         else:
-            key = project_seed(self._stream_seed, INITIAL_CONDITION_DOMAIN)
-            self._batch.seed([signed_int64(key)], first, count, state)
+            super()._seed_nodes(first, count, state)
 
     def _prepare_steps(self) -> None:
         self._window = None  # the kernels keep their own

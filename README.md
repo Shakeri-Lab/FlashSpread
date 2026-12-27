@@ -24,8 +24,8 @@ trajectories.
 - **Memoryless propagation without stale rates.** Built-in SIS/SIR execution performs
   dense node rate and sampling work while propagating influence through the changed
   outgoing frontier.
-- **Independent ensembles.** A shared CSR graph drives node-major `[N, R]` state with
-  one adaptive clock and random stream per replica.
+- **Ensembles.** `Ensemble` runs the SEIR model many times on one graph. Each run equals the
+  scalar run of the same episode, and ensembles with a common seed can be compared run by run.
 - **Scalable graph storage.** `GraphCSR` stores int32 incoming CSR, keeps unit weights
   symbolic, reconstructs COO only on request, and builds its outgoing transpose lazily.
 - **Semantics-preserving dispatch.** Only the exact, unmodified built-in `SEIRModel`
@@ -181,31 +181,54 @@ config = fs.EngineConfig(execution="cuda_graph", batch_steps=50)
 sim = fs.Simulator(graph, model, device="cuda", seed=1, config=config)
 ```
 
-### Independent ensembles
+### Many runs at once
 
-The ensemble factory stores the graph once and advances independent trajectories. State,
-age, and rate tensors are node-major `[N, R]`; `tau` and `current_time` have shape `[R]`.
-CUDA selects the tiled Triton implementation, while CPU selects the PyTorch reference.
+`Ensemble` runs the SEIR model many times on one graph. On a GPU the runs go side by side,
+and on a CPU they take turns. Run `r` is the run that a `Simulator` with the same seed gives
+after `reset(episode=r)`, however many runs there are.
 
 ```python
 import flashspread as fs
-from flashspread.engines import create_ensemble_engine
 
-graph = fs.regular_graph(100_000, degree=8, seed=2, algorithm="circulant")
-model = fs.SEIRModel(beta=0.3)
-engine = create_ensemble_engine(graph, model, replicas=32, seed=2)
+graph = fs.regular_graph(5_000, degree=8, seed=2, algorithm="circulant")
+model = fs.SEIRModel(beta=0.10, mean_ei=5.0, median_ei=4.0, mean_ir=7.5, median_ir=5.0)
 
-engine.seed_infection(100)
-tau, state = engine.step()
-counts = engine.count_by_state()
+runs = fs.Ensemble(graph, model, replicas=50, seed=2).seed_infection(50)
+before = runs.run(until=100.0)
 
-print(tau.shape)                  # [32]
-print(state.shape)                # [100_000, 32]
-print(counts.shape)               # [32, 4]
+print(before["I"].shape)                        # [50, 101]: runs, times
+print(before.infected.mean(axis=0).max())       # peak of the mean curve
+print(before.final_attack_rate.std())           # spread between runs
+print(before[3].peak_time)                      # run 3, an ordinary Trajectory
 ```
 
-`Simulator` intentionally remains scalar: a single `Trajectory` cannot represent the
-ensemble engine's independently adaptive clocks.
+Two ensembles with the same seed give each node the same random numbers. Compare them run by
+run to see the effect of a change: most of the noise cancels.
+
+```python
+less = fs.SEIRModel(beta=0.095, mean_ei=5.0, median_ei=4.0, mean_ir=7.5, median_ir=5.0)
+after = fs.Ensemble(graph, less, replicas=50, seed=2).seed_infection(50).run(until=100.0)
+effect = after.peak_infected - before.peak_infected
+
+print(effect.mean(), effect.std() / 50**0.5)    # change of the peak, and its standard error
+```
+
+In a test with 10,000 nodes, this took 7 to 69 times fewer runs than independent random
+numbers, depending on the outcome of interest.
+
+Adaptive steps have an ensemble engine of their own, for any model. Its runs have independent
+clocks, so it returns states rather than trajectories:
+
+```python
+from flashspread.engines import create_ensemble_engine
+
+engine = create_ensemble_engine(graph, fs.SISModel(beta=0.5, delta=0.2), replicas=32, seed=2)
+engine.seed_infection(100)
+tau, state = engine.step()
+
+print(tau.shape, state.shape)                   # [32], [5_000, 32]
+print(engine.count_by_state().shape)            # [32, 2]
+```
 
 ## Configuration and dispatch
 
@@ -346,10 +369,14 @@ times the average, nodes are therefore stored in order of their degree, and each
 program of its own. Random numbers belong to the original node numbers, and results come back
 in the original order, so nothing else changes.
 
-### Ensemble family
+### Ensembles
 
-Ensembles share incoming CSR metadata but retain independent state, age, adaptive time,
-and random streams per replica. The exact constant-transmission built-in SEIR path uses a
+`Ensemble` uses the kernels of fixed steps. Arrays hold one entry per node and run, so the
+doses that a source has put out in 32 runs share a cache line, and a program sums them for 32
+runs at a time. Large ensembles are split into batches that fit the GPU's memory.
+
+The adaptive ensemble engine shares incoming CSR metadata but retains independent state, age,
+adaptive time, and random streams per replica. The exact constant-transmission built-in SEIR path uses a
 packed infectious bitmap, tiled CSR/rate evaluation, compact per-replica reductions, and a
 tiled transition phase. Other supported models use the tiled gather with reference model
 and transition hooks.

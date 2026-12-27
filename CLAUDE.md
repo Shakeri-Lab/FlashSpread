@@ -37,9 +37,9 @@ Rules for public API work:
   compatibility, but callers cannot combine them with `config=`.
 - Keep direct engine classes and factory functions available for power users, tests, and
   benchmarks. Do not make them the recommended introductory API.
-- `Simulator` is intentionally scalar. Independent shared-graph trajectories use
-  `flashspread.engines.create_ensemble_engine`; their per-replica clocks do not fit the
-  scalar `Trajectory` contract.
+- `Simulator` is intentionally scalar. Many runs on one graph use `Ensemble`, which takes
+  fixed steps, or `flashspread.engines.create_ensemble_engine` for adaptive ones, whose
+  per-replica clocks do not fit a common time axis.
 - Keep both examples facade-based and runnable on CPU or CUDA. They should demonstrate
   `EngineConfig`, `Simulator`, `Trajectory`, and CSR-native graph construction.
 
@@ -126,7 +126,14 @@ rule. The README and `results/gpu_review_check/` have the accuracy and timings b
   simulation over a wide range of models and graphs.
 - `infection_time_errors()` finds stepping errors without a reference simulation.
 
-### Ensembles
+### Ensembles with fixed steps
+
+`Ensemble` keeps a `RenewalEngineFixedStep` for its parameters. On a CPU that engine computes
+the runs one after another. On CUDA a `FixedStepBatch` computes many side by side, with the
+kernels of single runs. Run `r` must equal the scalar run with `episode=r` bit for bit, for any
+number of runs, tile, and batch size. New features must keep this for constant transmission.
+
+### Ensembles with adaptive steps
 
 Ensemble state, age, and rates are node-major `[N, R]`; `tau` and `current_time` are `[R]`.
 Every replica has an independent clock and random stream while sharing one CSR graph. CUDA
@@ -325,8 +332,9 @@ Evidence rules:
 flashspread/
 ├── __init__.py                 # lazy public exports
 ├── config.py                   # immutable EngineConfig and dispatch policy
-├── simulator.py                # scalar public facade
-├── trajectory.py               # recorded scalar observables
+├── simulator.py                # one run: public facade
+├── ensemble.py                 # many runs: public facade
+├── trajectory.py               # recorded observables of one or many runs
 ├── graphs.py                   # public graph constructors
 ├── engines/
 │   ├── __init__.py             # scalar and ensemble factories

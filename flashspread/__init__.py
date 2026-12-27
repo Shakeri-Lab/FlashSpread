@@ -37,8 +37,10 @@ __email__ = "hs9hd@virginia.edu"
 _LAZY_EXPORTS = {
     # Blessed simulation facade
     "Simulator": ("flashspread.simulator", "Simulator"),
+    "Ensemble": ("flashspread.ensemble", "Ensemble"),
     "EngineConfig": ("flashspread.config", "EngineConfig"),
     "Trajectory": ("flashspread.trajectory", "Trajectory"),
+    "Trajectories": ("flashspread.trajectory", "Trajectories"),
     # Blessed graph API
     "regular_graph": ("flashspread.graphs", "regular_graph"),
     "barabasi_albert": ("flashspread.graphs", "barabasi_albert"),
@@ -108,8 +110,10 @@ def __dir__() -> list[str]:
 __all__ = [
     # Simulation
     "Simulator",
+    "Ensemble",
     "EngineConfig",
     "Trajectory",
+    "Trajectories",
     # Graphs
     "regular_graph",
     "barabasi_albert",

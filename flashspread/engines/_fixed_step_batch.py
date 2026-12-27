@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 import torch
 
@@ -15,6 +16,8 @@ _BLOCK = 1024
 _LIST_BLOCK = 128
 # Edges that the screen kernel reads at a time for each of its 128 nodes.
 _LANES = 1
+# Runs that a program works on, if there are many. Their doses fill a 128-byte cache line.
+_TILED_RUNS = 32
 # Programs that share the list of nodes to solve for, and the counting.
 _LIST_PROGRAMS = 4096
 _COUNT_PROGRAMS = 512
@@ -38,6 +41,18 @@ class Process:
     age_dependent: bool
     time_step: float
     rate_unit: float
+
+    @classmethod
+    def of(cls, engine) -> "Process":
+        """The process that a :class:`RenewalEngineFixedStep` simulates."""
+        return cls(
+            beta=engine._beta,
+            latent_law=engine._latent_law,
+            infectious_law=engine._infectious_law,
+            age_dependent=engine._age_dependent,
+            time_step=engine._length,
+            rate_unit=engine._rate_unit,
+        )
 
 
 class FixedStepBatch:
@@ -68,11 +83,14 @@ class FixedStepBatch:
         self.num_entries = self.num_nodes * num_runs
         self._kernels = kernels
         hubs = self._arrange_nodes(traversal)
-        # (first place, nodes, nodes per program, edges and runs at a time)
-        self._tiles = [(0, hubs, 1, 512, 1), (hubs, self.num_nodes - hubs, 128, _LANES, 1)]
-        self._tiles = [tile for tile in self._tiles if tile[1]]
+        # Nodes per program, and edges and runs that it reads at a time.
+        hub, others = ((1, 512, 1), (128, _LANES, 1)) if num_runs == 1 else (
+            (1, 16, _TILED_RUNS), (32, 1, _TILED_RUNS)
+        )
+        tiles = (0, hubs, *hub), (hubs, self.num_nodes - hubs, *others)
+        self._tiles = [tile for tile in tiles if tile[1]]
         at_once = _MAX_SOLVED_AT_ONCE_WITH_HUBS if hubs else _MAX_SOLVED_AT_ONCE
-        self._listed = self.num_entries > at_once
+        self._listed = num_runs > 1 or self.num_entries > at_once
 
         def entries(*shape, dtype=torch.float32) -> torch.Tensor:
             return torch.empty((self.num_entries, *shape), device=self.device, dtype=dtype)
@@ -128,7 +146,7 @@ class FixedStepBatch:
         return hubs
 
     # ---- the start of a run ------------------------------------------------
-    def draw(self, keys: list[int]) -> None:
+    def draw(self, keys) -> None:
         """Return every run to time zero, with the random numbers of its key."""
         with torch.cuda.device(self.device):
             self._launch(
@@ -153,7 +171,7 @@ class FixedStepBatch:
         self._clock = (0, 0.0)
         self.is_over = False
 
-    def seed(self, order_keys: list[int], first: int, count: int, state: int) -> None:
+    def seed(self, order_keys, first: int, count: int, state: int) -> None:
         """Move ``count`` nodes of every run into ``state`` at time zero."""
         if not count:
             return
@@ -178,6 +196,29 @@ class FixedStepBatch:
                 REORDERED=self.places is not None,
                 BLOCK_SIZE=_BLOCK,
             )
+        self.is_over = False
+
+    def set_state(self, state: torch.Tensor, age: torch.Tensor, keys) -> None:
+        """Start every run from this compartment, and time spent in it, of each node."""
+        from .renewal_fixed_step import draw_open_times, initial_times, uniform_draws
+
+        laws = self.process.latent_law, self.process.infectious_law
+        numbers = self.numbers
+        if numbers is None:
+            numbers = torch.arange(self.num_nodes, device=self.device)
+        known = [times[:, None] for times in initial_times(state[numbers], age[numbers], 0.0)]
+        keys = torch.tensor(keys, device=self.device, dtype=torch.int64)
+        columns = [
+            values.view(self.num_nodes, self.num_runs)
+            for values in (self.infected_at, self.threshold, self.latent, self.infectious)
+        ]
+        # A few runs at a time, because the draws need much more room than their results.
+        for runs in torch.arange(self.num_runs).split(_TILED_RUNS):
+            part = slice(int(runs[0]), int(runs[-1]) + 1)
+            uniforms = uniform_draws(numbers.to(torch.int64)[:, None], keys[None, part])
+            drawn = known[0], *draw_open_times(uniforms, *known, 0.0, laws)
+            for column, values in zip(columns, drawn):
+                column[:, part] = values
         self.is_over = False
 
     def restart(self, origin: float) -> None:
@@ -286,6 +327,13 @@ class FixedStepBatch:
             )
 
     # ---- results -----------------------------------------------------------
+    def infection_times(self, until: float) -> torch.Tensor:
+        """When each node was infected in each run, as ``[run, node]`` on the host."""
+        times = self.infected_at.view(self.num_nodes, self.num_runs)
+        if self.places is not None:
+            times = times[self.places]
+        return times.T.masked_fill(times.T > torch.tensor(until), math.inf).cpu()
+
     def reached(self, times: torch.Tensor) -> torch.Tensor:
         """Nodes that have entered E, I, and R by each time, as ``[run, time, 3]``."""
         cdiv = self._kernels.triton.cdiv

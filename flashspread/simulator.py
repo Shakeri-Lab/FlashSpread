@@ -13,7 +13,8 @@ methods return different second elements (state vs. event count), and the model
 itself, so both model families work through one interface.
 
 Power users keep full access to the engine zoo via ``flashspread.engines`` and
-can inject a pre-built engine with ``engine=``.
+can inject a pre-built engine with ``engine=``. For many runs of one model, see
+:class:`flashspread.Ensemble`.
 
 Example:
     >>> import flashspread as fs
@@ -26,12 +27,11 @@ Example:
 
 from __future__ import annotations
 
-import math
 
 import numpy as np
 
 from .config import EngineConfig
-from .trajectory import Trajectory
+from .trajectory import Trajectory, sample_times
 from .utils import (
     is_markovian,
     resolve_device,
@@ -435,9 +435,8 @@ class Simulator:
         self._engine.simulate_until(until)
         end = self.current_time
         self._has_stepped = self._has_stepped or end > start
-        samples = max(0, math.ceil((end - start) / record_every - 1e-9))
-        times = np.append(start + record_every * np.arange(samples), end)
-        return times, self._engine.counts_at(times).cpu().numpy()
+        times = sample_times(start, end, record_every)
+        return times, self._engine.counts_at(times).numpy()
 
     def __repr__(self) -> str:
         kind = "markovian" if is_markovian(self.model) else "renewal"
