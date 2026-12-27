@@ -188,7 +188,9 @@ def _create_fixed_step(graph, model, plan: _ResolvedEnginePlan):
     module = importlib.import_module("flashspread.engines.renewal_fixed_step")
     options = plan.factory_kwargs()
     model = copy.copy(model)
-    model.transmission_mode = options.pop("transmission_mode")
+    transmission_mode = options.pop("transmission_mode")
+    if hasattr(model, "transmission_mode"):
+        model.transmission_mode = transmission_mode
     common = {
         "device": plan.device,
         "seed": plan.seed,

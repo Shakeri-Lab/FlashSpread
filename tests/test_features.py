@@ -1,4 +1,4 @@
-"""Schedules, holding times, vaccination, and isolation, against an exact solution."""
+"""Schedules, holding times, interventions, and SIR, against an exact solution."""
 
 import math
 import os
@@ -33,6 +33,12 @@ FEATURES = {
             fs.Vaccination(time=14.0, share=0.5, efficacy=0.7, leaky=False),
             fs.Vaccination(time=0.0, share=1.0, efficacy=0.6, nodes=range(60)),
         ]
+    ),
+    "no latent period": dict(
+        beta=0.08 * LOCKDOWN,
+        latent=fs.Fixed(0.0),
+        infectious=fs.Exponential(6.0),
+        interventions=[fs.Vaccination(time=8.0, share=0.4, efficacy=0.7)],
     ),
     "everything": dict(
         beta=0.15 * LOCKDOWN,
@@ -293,6 +299,54 @@ def test_node_factors_are_edge_weights():
             graph.with_node_factors(bad)
 
 
+def test_sir_runs_are_exact_whatever_the_step():
+    graph, model = _graph(_contacts(500)), fs.SIRModel(beta=0.1, gamma=0.15)
+    same = fs.SEIRModel(beta=0.1, latent=fs.Fixed(0.0), infectious=fs.Exponential(1 / 0.15))
+    solution = RenewalEngineFixedStep(graph, same, seed=2)
+    solution.seed_infection(5)
+    exact = _exact_infection_times(_contacts(500), solution, 60.0)
+    for time_step in (None, 0.5, 5.0):
+        config = fs.EngineConfig(stepping="fixed", time_step=time_step)
+        sim = fs.Simulator(graph, model, device="cpu", seed=2, config=config).seed_infection(5)
+        trajectory = sim.run(until=60.0)
+        assert sim.engine.time_step == (time_step or 1.0)
+        times = sim.engine.infected_at.double().numpy()
+        np.testing.assert_array_equal(np.isfinite(times), np.isfinite(exact))
+        assert 100 < np.isfinite(exact).sum() < 490
+        np.testing.assert_allclose(times, exact, atol=0.01)
+        assert float(sim.engine.infection_time_errors().max()) < 0.01
+    assert trajectory.state_names == ("S", "I", "R") and trajectory.counts.shape == (61, 3)
+    assert trajectory["I"][0] == 5 and trajectory.counts[-1].tolist() == (
+        torch.bincount(sim.engine.state, minlength=3).tolist()
+    )
+    assert sim.num_infected() == trajectory["I"][-1]
+
+
+def test_sir_compartments_and_ensembles():
+    graph, model = _graph(_contacts(300)), fs.SIRModel(beta=0.1, gamma=0.15)
+    state = torch.arange(300) % 3
+    config = fs.EngineConfig(stepping="fixed")
+    sim = fs.Simulator(graph, model, device="cpu", seed=2, config=config)
+    sim.set_initial_state(state)
+    assert torch.equal(sim.engine.state, state.to(torch.int32))
+    runs = fs.Ensemble(graph, model, 3, device="cpu", seed=2)
+    result = runs.seed_infection(4).seed_infection(20, state=2).run(until=30.0)
+    assert result.counts[:, 0].tolist() == [[276, 4, 20]] * 3
+    sim.reset(episode=2).seed_infection(4).seed_infection(20, state=2)
+    np.testing.assert_array_equal(sim.run(until=30.0).counts, result.counts[2])
+    # Leaps remain the default of a single run.
+    assert type(fs.Simulator(graph, model, device="cpu").engine).__name__ == "MarkovianEngine"
+    with pytest.raises(ValueError, match="gamma"):
+        fs.Ensemble(graph, fs.SIRModel(gamma=0.0), 2, device="cpu")
+    with pytest.raises(ValueError, match="transmission"):
+        fs.Simulator(graph, model, device="cpu", config=fs.EngineConfig(
+            stepping="fixed", transmission="constant"))
+    with pytest.raises(TypeError, match="fixed steps"):
+        fs.Ensemble(graph, fs.SISModel(), 2, device="cpu")
+    with pytest.raises(ValueError, match="cannot be zero"):
+        fs.SEIRModel(infectious=fs.Fixed(0.0))
+
+
 def test_isolated_nodes_still_count_as_infectious():
     """Without transmission left, isolation changes no count."""
     graph = _graph(_contacts(100))
@@ -316,6 +370,7 @@ from tests.test_fixed_step import _contacts, _graph
 
 torch.cuda.device = contextlib.nullcontext  # the interpreter works on host tensors
 batch._LIST_PROGRAMS, batch._HUB, batch._ENTRIES_PER_CHECK = 2, 12, 1
+batch._MAX_SOLVED_AT_ONCE_WITH_HUBS = {at_once}
 contacts = _contacts(70)
 for weighted in {weighted}:
     graph = _graph(contacts if weighted else (contacts > 0).astype(float))
@@ -348,6 +403,8 @@ for weighted in {weighted}:
 def test_kernels_give_the_bits_of_the_reference(name):
     weighted, until = ("(True, False)", "16.3") if name == "everything" else ("(False,)", "15.0")
     script = _KERNEL_SCRIPT.replace("{name}", name).replace("{until}", until)
+    # Ensembles always solve from a list, so let single runs solve at once, except for one.
+    script = script.replace("{at_once}", "0" if name == "schedule" else "1 << 18")
     result = subprocess.run(
         [sys.executable, "-c", script.replace("{weighted}", weighted)],
         cwd=Path(__file__).resolve().parents[1],

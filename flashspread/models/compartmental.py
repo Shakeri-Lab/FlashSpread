@@ -20,7 +20,7 @@ from typing import Optional
 
 from ..utils import validate_fp32_control
 from .hazards import lognormal_hazard_stable
-from .holding_times import HoldingTime, LogNormal
+from .holding_times import Fixed, HoldingTime, LogNormal
 from .policies import Isolation, Schedule, Vaccination
 
 NEEDS_FIXED_STEPS = (
@@ -282,6 +282,8 @@ class SEIRModel:
             mean_ei, median_ei, latent = latent.mean, latent.median, None
         if isinstance(infectious, LogNormal):
             mean_ir, median_ir, infectious = infectious.mean, infectious.median, None
+        if infectious == Fixed(0.0):
+            raise ValueError("the infectious period cannot be zero")
         self._other_latent, self._other_infectious = latent, infectious
         self.interventions = tuple(interventions)
         for policy in self.interventions:

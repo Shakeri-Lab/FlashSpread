@@ -22,6 +22,10 @@ infected in the end does not depend on the step.
 Results become final one step later. The engine keeps one step ahead of its clock, and what
 it returns never changes afterwards.
 
+**Without a latent period**, as in SIR, infections chain within a step. A step is then repeated
+until no infection time changes by more than the solver's tolerance, which gives the exact
+solution whatever the step.
+
 **Beyond a constant rate.** If ``beta`` changes over time, the dose of a source is a difference
 of the integral of ``beta``, which :class:`Transmission` looks up. Isolation ends the time that a
 source sheds. A vaccination stops the steps at its time, subtracts from each threshold the dose
@@ -55,7 +59,7 @@ from ..core.host_rng import (
     splitmix64_word,
 )
 from ..models.hazards import lognormal_hazard_stable
-from ..models.holding_times import LogNormal
+from ..models.holding_times import Fixed, LogNormal
 from ..models.policies import Isolation, Schedule, Vaccination
 from ..utils import (
     validate_compartment,
@@ -73,6 +77,9 @@ DOSE_UNITS = 2.0**22
 MAX_DOSE = 256.0
 #: Rounds of Newton's method and bisection, more than any solution takes.
 MAX_ROUNDS = 24
+#: Most passes over a step that is repeated. A pass settles at least the next infection of
+#: each chain, and chains within a step are short.
+MAX_PASSES = 64
 #: Threshold of nodes that cannot be infected.
 NEVER = 2**31 - 1
 
@@ -80,13 +87,17 @@ NEVER = 2**31 - 1
 def default_time_step(model) -> float:
     """The step taken when none is given: a short latent period, rounded down to a power of two.
 
+    Without a latent period, the step only decides how much work there is. It is then a
+    quarter of the median infectious period.
+
     One latent period in seven is shorter than the time chosen, the 15% quantile. Errors come
     only from nodes that are infected and turn infectious within a step or two, so neither the
     infectious period nor the transmission rate matters. A power of two makes the ends of all
     steps exact in fp32.
     """
+    length = model.latent.quantile(0.15) or model.infectious.quantile(0.5) / 4.0
     # The margin keeps rounding from halving a step that is a power of two already.
-    return 2.0 ** math.floor(math.log2(model.latent.quantile(0.15)) + 1e-6)
+    return 2.0 ** math.floor(math.log2(length) + 1e-6)
 
 
 def stream_keys(seed: int, episode: int = 0, redraw: int = 0) -> tuple[int, int]:
@@ -229,15 +240,19 @@ class RenewalEngineFixedStep:
         time_step: float | None = None,
         seed: int = 12345,
     ):
-        from ..config import supports_fused_renewal
+        from ..config import as_fixed_step_model
 
-        if not supports_fused_renewal(model):
-            raise TypeError(
-                f"{type(self).__name__} requires the exact, unmodified built-in "
-                "SEIRModel; custom models need the adaptive reference engine"
-            )
         self.model = model
+        model = as_fixed_step_model(model)
+        if model is None:
+            raise TypeError(
+                f"{type(self).__name__} requires the exact, unmodified built-in SEIRModel "
+                "or SIRModel; custom models need the adaptive reference engine"
+            )
+        # An SIR model has no compartment E. Its three are the numbers 0, 2, and 3 in here.
+        self._compartment = (0, 2, 3) if self.model.num_states == 3 else (0, 1, 2, 3)
         self._laws = model.latent, model.infectious
+        self._repeats = model.latent == Fixed(0.0)
         self._age_dependent = model.transmission_mode == "age_dependent"
         if self._age_dependent and (
             isinstance(model.beta, Schedule) or not isinstance(model.infectious, LogNormal)
@@ -392,12 +407,12 @@ class RenewalEngineFixedStep:
 
     # ---- initial conditions ------------------------------------------------
     def seed_infection(self, num_infected: int, state: int | None = None) -> None:
-        """Move ``num_infected`` random nodes into ``state``, by default Exposed.
+        """Move ``num_infected`` random nodes into ``state``, by default the one after S.
 
         All other nodes keep their random numbers. Further calls take further nodes.
         """
-        state = self.model.exposed if state is None else state
-        state = validate_compartment(state, self.model.num_states)
+        state = 1 if state is None else state
+        state = self._compartment[validate_compartment(state, self.model.num_states)]
         count = validate_population_count(num_infected, self.num_nodes)
         if self._num_seeded + count > self.num_nodes:
             raise ValueError(
@@ -440,6 +455,7 @@ class RenewalEngineFixedStep:
             device=self.device,
             initial_age=initial_age,
         )
+        state = self._from_public(state)
         age = torch.zeros_like(self._latent) if age is None else age
         if self._numbers is not None:
             state, age = state[self._numbers], age[self._numbers]
@@ -449,6 +465,12 @@ class RenewalEngineFixedStep:
             times.copy_(values)
         self._draw_future()
         self._restart()
+
+    def _from_public(self, state: torch.Tensor) -> torch.Tensor:
+        """The compartments of an SEIR model for those of :attr:`model`."""
+        if len(self._compartment) == 4:
+            return state
+        return torch.tensor(self._compartment, device=state.device)[state.to(torch.int64)]
 
     def _interrupt(self) -> None:
         """Before a change during a run: withdraw the infections that lie ahead of the clock."""
@@ -524,9 +546,9 @@ class RenewalEngineFixedStep:
             return
         steps = self._steps_until(target_time)
         if steps > self._steps_from_origin:
-            self._launch(self._steps_from_origin, steps)
-            self.total_steps += steps - self._steps_from_origin
-            self._steps_from_origin = steps
+            before, self._steps_from_origin = self._steps_from_origin, steps
+            self._launch(before, steps)
+            self.total_steps += self._steps_from_origin - before
         self._now = target_time
 
     def _steps_until(self, target_time: float) -> int:
@@ -552,9 +574,14 @@ class RenewalEngineFixedStep:
     def _launch(self, first: int, last: int) -> None:
         """Compute the internal steps from ``first`` up to but not including ``last``."""
         for step in range(first, last):
-            if not self._over:
+            if self._over:
+                return
+            quiet = not self._compute_step(step)
+            for _ in range(MAX_PASSES - 1):
+                if not (self._repeats and self._moved.numel()):
+                    break
                 self._compute_step(step)
-                self._over = not self._moved.numel() and not self._can_go_on()
+            self._over = quiet and not self._can_go_on()
 
     def _can_go_on(self) -> bool:
         """Whether the present infections, left to run their course, would cause another one."""
@@ -566,7 +593,8 @@ class RenewalEngineFixedStep:
         threshold = self._threshold[nodes]
         return (self._received_by(when, nodes) >= threshold) & (threshold < NEVER)
 
-    def _compute_step(self, step: int) -> None:
+    def _compute_step(self, step: int) -> bool:
+        """Compute a step, and return whether that changed any infection time."""
         start, stop = self._bound(step), self._bound(step + 1)
         back = self._bound(max(step - 1, 0))
 
@@ -579,17 +607,31 @@ class RenewalEngineFixedStep:
 
         # Screen.
         nodes = torch.nonzero(self._infected_at > start).squeeze(1)
-        nodes = nodes[self._reaches_threshold(stop, nodes)]
+        reached = self._reaches_threshold(stop, nodes)
+        lost = nodes[~reached]  # if an earlier pass over this step has infected them
+        lost = lost[torch.isfinite(self._infected_at[lost])] if self._repeats else lost[:0]
+        nodes = nodes[reached]
         again = moved[(self._infected_at[moved] > back) & (self._infected_at[moved] <= start)]
         again = again[self._have_source_in(moved[changed], again)]
         reached = self._reaches_threshold(stop, again)
         # What looked like an infection may no longer reach the threshold.
-        self._infected_at[again[~reached]] = math.inf
+        lost = torch.cat((lost, again[~reached]))
+        self._infected_at[lost] = math.inf
 
         # Solve.
         nodes = torch.cat((nodes, again[reached]))
-        self._infected_at[nodes] = self._solve(nodes, back, stop)
-        self._moved = torch.cat((nodes, again[~reached]))
+        solution, before = self._solve(nodes, back, stop), self._infected_at[nodes]
+        if self._repeats:  # The solver may return any number within its tolerance.
+            close = (solution - before).abs() <= 2.0 * self._tolerance(stop)
+            solution = torch.where(close, before, solution)
+        changed = solution != before
+        self._infected_at[nodes] = solution
+        self._moved = torch.cat((nodes[changed], lost))
+        return bool(self._moved.numel())
+
+    def _tolerance(self, stop: float) -> float:
+        """How accurate infection times are in a step that ends at ``stop``."""
+        return max(self._length * 2.0**-13, stop * 2.0**-22)
 
     def _solve(self, nodes: torch.Tensor, back: float, stop: float) -> torch.Tensor:
         """When each of ``nodes`` reaches its threshold, a time after ``back`` up to ``stop``.
@@ -597,8 +639,7 @@ class RenewalEngineFixedStep:
         Newton's method, starting from ``stop``. Every guess shrinks the bracket around the
         solution, and a guess outside of it is replaced by its middle.
         """
-        length = self._length
-        tolerance = max(length * 2.0**-13, stop * 2.0**-22)
+        length, tolerance = self._length, self._tolerance(stop)
         # Strictly after ``back``, so that counts taken there stay valid.
         earliest = _fp32(back + max(length * 2.0**-12, back * 2.0**-22))
         solution = torch.full((nodes.numel(),), stop, device=self.device)
@@ -784,7 +825,8 @@ class RenewalEngineFixedStep:
     def state(self) -> torch.Tensor:
         """Current compartment of every node, computed from the event times."""
         now = self._clock()
-        return sum((times <= now).to(torch.int32) for times in self._event_times())
+        state = sum((times <= now).to(torch.int32) for times in self._event_times())
+        return state if len(self._compartment) == 4 else (state - 1).clamp_min(0)
 
     @property
     def age(self) -> torch.Tensor:
@@ -796,11 +838,11 @@ class RenewalEngineFixedStep:
         return now - entered
 
     def count_by_state(self) -> torch.Tensor:
-        """Current number of nodes in S, E, I, and R."""
+        """Current number of nodes in each compartment."""
         return self.counts_at([self._now])[0]
 
     def counts_at(self, times) -> torch.Tensor:
-        """Numbers in S, E, I, and R at each of ``times``, one row per time.
+        """Numbers of nodes per compartment at each of ``times``, one row per time.
 
         Event times are kept, so ``times`` may lie anywhere between zero and
         ``current_time``, in any order. The result is on the host.
@@ -815,7 +857,7 @@ class RenewalEngineFixedStep:
         infected, infectious, recovered = reached.cpu().to(torch.int64).unbind(-1)
         susceptible = self.num_nodes - infected
         counts = susceptible, infected - infectious, infectious - recovered, recovered
-        return torch.stack(counts, dim=-1)
+        return torch.stack([counts[state] for state in self._compartment], dim=-1)
 
     def _reached(self, times: torch.Tensor) -> torch.Tensor:
         """Number of nodes that have entered E, I, and R by each of ``times``."""
@@ -936,7 +978,8 @@ class RenewalEngineFixedStepFused(RenewalEngineFixedStep):
         self._batch.restart(self._origin)
 
     def _launch(self, first: int, last: int) -> None:
-        self._batch.compute(last)
+        # Repeated steps may run ahead.
+        self._steps_from_origin = self._batch.compute(last)
 
     def _reached(self, times: torch.Tensor) -> torch.Tensor:
         return self._batch.reached(times)[0]

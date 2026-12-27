@@ -48,7 +48,8 @@ class Ensemble:
 
     Run ``r`` is the run that a :class:`~flashspread.Simulator` with the same seed gives
     after ``reset(episode=r)``, whatever the number of runs. It uses fixed steps, so the
-    model must be the built-in ``SEIRModel``.
+    model must be the built-in ``SEIRModel`` or ``SIRModel``. For SIR, the simulator then needs
+    ``EngineConfig(stepping="fixed")``.
 
     Two ensembles with the same seed give every node the same random numbers in run ``r``.
     To see the effect of a change in the model, compare them run by run: the noise that both
@@ -56,7 +57,7 @@ class Ensemble:
 
     Args:
         graph: a :class:`GraphCSR` or a generated graph exposing one as ``csr``.
-        model: the built-in :class:`~flashspread.SEIRModel`.
+        model: the built-in :class:`~flashspread.SEIRModel` or :class:`~flashspread.SIRModel`.
         replicas: number of runs.
         device: ``"cuda"``, ``"cpu"``, a ``torch.device``, or None to auto-detect.
         seed: base seed. ``None`` draws a fresh one; read it back from :attr:`seed`.
@@ -80,7 +81,11 @@ class Ensemble:
         self.replicas = operator.index(replicas)
         if self.replicas <= 0:
             raise ValueError(f"replicas must be positive, got {replicas}")
-        plan = (EngineConfig() if config is None else config)._resolve_plan(
+        config = EngineConfig() if config is None else config
+        if config.stepping == "auto" and not config._adaptive_settings and is_markovian(model):
+            # SIR takes adaptive steps by default, which ensembles do not have.
+            config = replace(config, stepping="fixed")
+        plan = config._resolve_plan(
             resolve_device(device),
             markovian=is_markovian(model),
             model=model,
@@ -89,7 +94,7 @@ class Ensemble:
         if plan.family != "fixed_step":
             raise TypeError(
                 "Ensemble takes fixed steps, which need the exact, unmodified built-in "
-                "SEIRModel and no setting for adaptive steps. Use "
+                "SEIRModel or SIRModel and no setting for adaptive steps. Use "
                 "flashspread.engines.create_ensemble_engine for other models"
             )
         self.model = model
@@ -130,14 +135,14 @@ class Ensemble:
     def seed_infection(self, num_infected: int, state: int | None = None) -> "Ensemble":
         """Start every run with ``num_infected`` random nodes in ``state``. Returns self.
 
-        Each run has nodes of its own. The state is Exposed by default. Further calls take
-        further nodes.
+        Each run has nodes of its own. The state is the one after S by default. Further calls
+        take further nodes.
         """
         if self._state is not None:
             raise RuntimeError(
                 "a complete initial state has been set; call reset() before seed_infection()"
             )
-        state = self.model.exposed if state is None else state
+        state = 1 if state is None else state
         state = validate_compartment(state, self.model.num_states)
         count = validate_population_count(num_infected, self.num_nodes)
         first = sum(count for _, count, _ in self._seeds)
@@ -230,9 +235,10 @@ class Ensemble:
             draw_keys, order_keys = zip(*keys)
             batch.draw(draw_keys)
             if self._state is not None:
-                batch.set_state(*self._state, draw_keys)
+                state, age = self._state
+                batch.set_state(engine._from_public(state), age, draw_keys)
             for start, count, state in self._seeds:
-                batch.seed(order_keys, start, count, state)
+                batch.seed(order_keys, start, count, engine._compartment[state])
             batch.draw_isolation(draw_keys)
             for (index, policy), last in zip(plans, steps):
                 batch.compute(last)

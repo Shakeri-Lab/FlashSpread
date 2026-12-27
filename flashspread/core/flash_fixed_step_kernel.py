@@ -21,6 +21,9 @@ integral. The kernels look them up in a table of ``3 * 2**DEPTH`` fp32 numbers: 
 of the schedule starts, its rate, and the integral up to its start. ``DEPTH`` is zero for a
 constant rate.
 
+Without a latent period, steps are repeated until no infection time changes. After each pass,
+``_fixed_step_settle_kernel`` moves on to the next step if that is so.
+
 ``_fixed_step_count_kernel`` counts the nodes past each transition at any number of times.
 
 No program reads what another program of the same launch writes, so the order in which
@@ -48,6 +51,8 @@ DOSE_UNITS = 2.0**22
 MAX_DOSE = 256.0
 #: Rounds of Newton's method and bisection, more than any solution takes.
 MAX_ROUNDS = 24
+#: Most passes over a step that is repeated.
+MAX_PASSES = 64
 #: Threshold of nodes that cannot be infected.
 NEVER = 2**31 - 1
 
@@ -88,6 +93,7 @@ if _HAS_TRITON:
     _DOSE_UNIT = tl.constexpr(1.0 / DOSE_UNITS)
     _MAX_DOSE = tl.constexpr(MAX_DOSE)
     _MAX_ROUNDS = tl.constexpr(MAX_ROUNDS)
+    _MAX_PASSES = tl.constexpr(MAX_PASSES)
     _NEVER = tl.constexpr(NEVER)
     _TABLE_END = tl.constexpr(TABLE_END)
     _CELLS_PER_UNIT = tl.constexpr(CELLS_PER_UNIT)
@@ -257,6 +263,19 @@ if _HAS_TRITON:
         # A node placed in I or R has spent no time in the compartments before.
         tl.store(latent_ptr + entry, 0.0, mask=tl.where(state >= 2, mask, False))
         tl.store(infectious_ptr + entry, 0.0, mask=tl.where(state >= 3, mask, False))
+
+    @triton.jit
+    def _tolerance(time_step, stop):
+        """How accurate infection times are in a step that ends at ``stop``."""
+        return tl.maximum(time_step * 2.0**-13, stop * 2.0**-22)
+
+    @triton.jit
+    def _settled(moment, before, time_step, stop, REPEATS: tl.constexpr):
+        """New infection times, or the ones before if the solver cannot tell them apart."""
+        if REPEATS:
+            close = tl.abs(moment - before) <= 2.0 * _tolerance(time_step, stop)
+            moment = tl.where(close, before, moment)
+        return moment
 
     @triton.jit
     def _bound(step, origin, time_step):
@@ -499,7 +518,7 @@ if _HAS_TRITON:
         ``RenewalEngineFixedStep._solve`` does the same. The first ``EDGES`` sources of a
         node stay in registers between rounds.
         """
-        tolerance = tl.maximum(time_step * 2.0**-13, stop * 2.0**-22)
+        tolerance = _tolerance(time_step, stop)
         earliest = back + tl.maximum(time_step * 2.0**-12, back * 2.0**-22)
         wanted = tl.max(unsolved.to(tl.int32), axis=1) > 0
         left = tl.where(wanted, degree, 0)
@@ -585,6 +604,7 @@ if _HAS_TRITON:
         HAS_WEIGHTS: tl.constexpr,
         AGE_DEPENDENT: tl.constexpr,
         DEPTH: tl.constexpr,
+        REPEATS: tl.constexpr,
         THEN: tl.constexpr,
         NODES: tl.constexpr,
         EDGES: tl.constexpr,
@@ -659,8 +679,10 @@ if _HAS_TRITON:
                 tl.atomic_add(counter_ptr, found)
         else:
             again = wanted & ~susceptible & (marks > 0) & (threshold > 0)
-            # What looked like an infection may no longer reach the threshold.
-            withdrawn = again & ~reached
+            # What looked like an infection may no longer reach the threshold. Those of this
+            # step come from an earlier pass over it.
+            earlier = susceptible & (infected_at < float("inf"))
+            withdrawn = (again | earlier) & ~reached
             tl.store(infected_at_ptr + entry, float("inf"), mask=withdrawn)
             number = tl.sum(tl.sum(withdrawn.to(tl.int32), axis=1), axis=0)
             if number > 0:
@@ -671,14 +693,17 @@ if _HAS_TRITON:
             number = tl.sum(flag, axis=0)
             if number > 0:
                 if THEN == "solve":
-                    tl.atomic_add(counter_ptr + 1, number)
                     moment = _solve_times(
                         first, degree, run[None, None, :], solve, threshold, back, stop,
                         num_runs, source_ptr, weight_ptr, window_ptr, schedule_ptr, time_step,
                         beta, mu, sigma, rate_unit, rate_scale, HAS_WEIGHTS, AGE_DEPENDENT,
                         DEPTH, NODES, EDGES, RUNS,
                     )
+                    moment = _settled(moment, infected_at, time_step, stop, REPEATS)
                     tl.store(infected_at_ptr + entry, moment, mask=solve)
+                    changed = solve & (moment != infected_at)
+                    number = tl.sum(tl.sum(changed.to(tl.int32), axis=1), axis=0)
+                    tl.atomic_add(counter_ptr + 1, number)
                 else:
                     slot = tl.atomic_add(counter_ptr, number)
                     slot = slot + tl.cumsum(flag, axis=0) - flag
@@ -709,6 +734,7 @@ if _HAS_TRITON:
         HAS_WEIGHTS: tl.constexpr,
         AGE_DEPENDENT: tl.constexpr,
         DEPTH: tl.constexpr,
+        REPEATS: tl.constexpr,
         ENTRIES: tl.constexpr,
         EDGES: tl.constexpr,
     ):
@@ -738,8 +764,21 @@ if _HAS_TRITON:
                 beta, mu, sigma, rate_unit, rate_scale, HAS_WEIGHTS, AGE_DEPENDENT, DEPTH,
                 ENTRIES, EDGES, 1,
             )
-            tl.store(infected_at_ptr + entry, tl.reshape(moment, [ENTRIES]), mask=mask)
+            moment = tl.reshape(moment, [ENTRIES])
+            before = tl.load(infected_at_ptr + entry, mask=mask, other=0.0)
+            moment = _settled(moment, before, time_step, stop, REPEATS)
+            tl.store(infected_at_ptr + entry, moment, mask=mask)
+            changed = mask & (moment != before)
+            tl.atomic_add(counter_ptr + 1, tl.sum(changed.to(tl.int32), axis=0))
             block += tl.num_programs(0)
+
+    @triton.jit
+    def _fixed_step_settle_kernel(counter_ptr, step_ptr):
+        """Go to the next step if the last pass has changed no infection time."""
+        passes = tl.load(counter_ptr + 2) + 1
+        settled = (tl.load(counter_ptr + 1) == 0) | (passes >= _MAX_PASSES)
+        tl.store(step_ptr, tl.load(step_ptr) + settled.to(tl.int32))
+        tl.store(counter_ptr + 2, tl.where(settled, 0, passes))
 
     @triton.jit(do_not_specialize=("num_times",))
     def _fixed_step_count_kernel(

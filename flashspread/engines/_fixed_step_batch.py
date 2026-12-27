@@ -42,6 +42,7 @@ class Process:
     laws: tuple[HoldingTime, HoldingTime]
     isolation: tuple[int, Isolation] | None
     age_dependent: bool
+    repeats: bool
     time_step: float
     rate_unit: float
 
@@ -53,6 +54,7 @@ class Process:
             laws=engine._laws,
             isolation=engine._isolation,
             age_dependent=engine._age_dependent,
+            repeats=engine._repeats,
             time_step=engine._length,
             rate_unit=engine._rate_unit,
         )
@@ -103,8 +105,9 @@ class FixedStepBatch:
         self._window = entries(3 if process.age_dependent else 2)
         self._dose = entries(dtype=torch.float32 if graph.has_weights else torch.int32)
         self._list = entries(dtype=torch.int32) if self._listed else self._dose
-        # Nodes put on the list in the last step, and others whose infection time has changed.
-        self._counter = torch.zeros(2, device=self.device, dtype=torch.int32)
+        # In the last step: nodes put on the list, and nodes whose infection time has changed.
+        # And if steps repeat, the passes over the present step.
+        self._counter = torch.zeros(3, device=self.device, dtype=torch.int32)
         self._step = torch.zeros(1, device=self.device, dtype=torch.int32)
         self._origin = torch.zeros(1, device=self.device, dtype=torch.float32)
         self.isolated = entries() if process.isolation else None
@@ -133,9 +136,7 @@ class FixedStepBatch:
             if window:
                 self._captured = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(self._captured):
-                    for offset in range(window):
-                        self._launch_step(offset)
-                    self._step.add_(window)
+                    self._launch_steps(window)
 
     def _arrange_nodes(self, traversal: str) -> int:
         """Decide how nodes are stored. Returns the number of hubs, which come first."""
@@ -300,30 +301,52 @@ class FixedStepBatch:
             self._launch_step(0, then="remain", until=until)
 
     # ---- stepping ----------------------------------------------------------
-    def compute(self, last: int) -> None:
-        """Compute the steps up to but not including ``last``, or until the epidemic is over."""
+    def _launch_steps(self, count: int) -> None:
+        """Launch the next steps, or if steps repeat, as many passes over them."""
+        if self.process.repeats:
+            for _ in range(count):
+                self._launch_step(0)
+                self._launch(
+                    self._kernels._fixed_step_settle_kernel,
+                    (1,),
+                    counter_ptr=self._counter,
+                    step_ptr=self._step,
+                )
+        else:
+            for offset in range(count):
+                self._launch_step(offset)
+            self._step.add_(count)
+
+    def compute(self, last: int) -> int:
+        """Compute the steps up to but not including ``last``, or until the epidemic is over.
+
+        Returns the step reached. If steps repeat, that may be more than was asked for.
+        """
         step, origin = self._clock
         windows_per_check = max(1, _ENTRIES_PER_CHECK // self.num_entries)
         windows = 0
         with torch.cuda.device(self.device):
             while step < last and not self.is_over:
-                if self._captured is not None and last - step >= self._window_length:
+                if self._captured is not None and (
+                    self.process.repeats or last - step >= self._window_length
+                ):
                     self._captured.replay()
                     step += self._window_length
                 else:
                     count = min(last - step, max(1, self._window_length))
-                    for offset in range(count):
-                        self._launch_step(offset)
-                    self._step.add_(count)
+                    self._launch_steps(count)
                     step += count
+                if self.process.repeats:
+                    step = int(self._step)
                 windows += 1
                 if windows % windows_per_check == 0 and step < last:
                     self.is_over = not self._can_go_on()
         self._clock = (step, origin)
+        return last if self.is_over else step
 
     def _can_go_on(self) -> bool:
         """Whether the present infections, left to run their course, would cause another one."""
-        if bool(self._counter.any()):
+        if bool(self._counter[:2].any()):
             return True
         self._launch_step(0, then="count", until=torch.finfo(torch.float32).max)
         return bool(self._counter[0])
@@ -378,6 +401,7 @@ class FixedStepBatch:
             num_runs=self.num_runs,
             rate_unit=process.rate_unit,
             rate_scale=1.0 / process.rate_unit,
+            REPEATS=process.repeats,
             **clock,
         )
         cdiv = kernels.triton.cdiv

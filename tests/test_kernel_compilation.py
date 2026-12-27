@@ -37,6 +37,7 @@ def _variants():
         yield f"seed, {reordered}", kernels._fixed_step_seed_kernel, constants, False
         constants = dict(constants, LATENT_TABLE=reordered, INFECTIOUS_TABLE=reordered)
         yield f"draw, {reordered}", kernels._fixed_step_draw_kernel, constants, True
+    yield "settle", kernels._fixed_step_settle_kernel, {}, False
     yield "count", kernels._fixed_step_count_kernel, dict(NODES=128, RUNS=1, TIMES=128), False
     yield "count, 8 runs", kernels._fixed_step_count_kernel, dict(NODES=16, RUNS=8, TIMES=32), False
     modes = [(False, False, 0), (True, False, 0), (False, True, 0), (True, True, 0),
@@ -53,10 +54,10 @@ def _variants():
             shapes = shapes[::3]
         actions = ("solve", "list", "count", "remain")
         for then, (nodes, edges, runs) in itertools.product(actions, shapes):
-            shape = dict(NODES=nodes, EDGES=edges, RUNS=runs)
+            shape = dict(NODES=nodes, EDGES=edges, RUNS=runs, REPEATS=depth > 0)
             yield (f"screen, {name}, {then}, {nodes}x{edges}x{runs}",
                    kernels._fixed_step_screen_kernel, dict(mode, THEN=then, **shape), False)
-        constants = dict(mode, ENTRIES=128, EDGES=8)
+        constants = dict(mode, ENTRIES=128, EDGES=8, REPEATS=depth > 0)
         yield f"solve, {name}", kernels._fixed_step_solve_kernel, constants, False
     block = dict(STATE_S=0, STATE_I=1, BLOCK_SIZE=128)
     yield "Markovian rates", markovian._markov_rate_reduce_kernel, block, True
@@ -73,7 +74,7 @@ def _variants():
 
 
 @pytest.mark.parametrize(
-    "group", ["draw", "seed", "count", "commit", "screen", "solve", "Markovian"]
+    "group", ["draw", "seed", "settle", "count", "commit", "screen", "solve", "Markovian"]
 )
 def test_kernels_compile_for_a_gpu(group):
     compiler = pytest.importorskip("triton.compiler")

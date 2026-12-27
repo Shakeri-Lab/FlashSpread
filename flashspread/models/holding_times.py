@@ -188,15 +188,22 @@ class Gamma(HoldingTime):
 
 @dataclass(frozen=True)
 class Fixed(HoldingTime):
-    """The same holding time for every node."""
+    """The same holding time for every node.
+
+    A latent period may be ``Fixed(0)``: nodes are then infectious as soon as they are infected.
+    """
 
     mean: float
 
     def __post_init__(self):
-        _positive("mean", self.mean)
+        if self.mean != 0 or isinstance(self.mean, bool):
+            _positive("mean", self.mean)
 
-    def _log_time(self, deviate: torch.Tensor) -> torch.Tensor:
-        return torch.full_like(deviate, math.log(self.mean))
+    @property
+    def table(self) -> torch.Tensor:
+        table = torch.zeros((NUM_CELLS, 4), dtype=torch.float64)
+        table[:, 0] = math.log(self.mean) if self.mean else -math.inf
+        return table
 
     def survival(self, time: torch.Tensor) -> torch.Tensor:
         return (time < self.mean).double()

@@ -107,6 +107,25 @@ def supports_fused_renewal(model) -> bool:
     return True
 
 
+def as_fixed_step_model(model):
+    """The SEIR model that fixed steps simulate for ``model``, or None if there is none.
+
+    An SIR model is an SEIR model without a latent period.
+    """
+    if supports_fused_renewal(model):
+        return model
+    if supports_builtin_markovian(model) != "sir":
+        return None
+    from .models import SEIRModel
+    from .models.holding_times import Exponential, Fixed
+
+    if not float(model.gamma) > 0.0:
+        raise ValueError("fixed steps need a positive recovery rate gamma")
+    return SEIRModel(
+        beta=float(model.beta), latent=Fixed(0.0), infectious=Exponential(1.0 / float(model.gamma))
+    )
+
+
 def supports_builtin_markovian(model) -> str | None:
     """Return ``"sis"``/``"sir"`` when ``model`` has exact built-in GPU semantics.
 
@@ -356,9 +375,9 @@ class EngineConfig:
 
             raise TypeError(NEEDS_FIXED_STEPS)
         if self._requires_fixed_steps:
-            if not supported:
+            if as_fixed_step_model(model) is None:
                 raise TypeError(
-                    "fixed steps require the exact, unmodified built-in SEIRModel"
+                    "fixed steps require the exact, unmodified built-in SEIRModel or SIRModel"
                 )
             return True
         return self.stepping == "auto" and supported and not self._adaptive_settings
@@ -373,6 +392,10 @@ class EngineConfig:
     ) -> _ResolvedEnginePlan:
         """Resolve declarative policy once into a typed construction plan."""
         fixed = self._takes_fixed_steps(model, markovian=markovian)
+        if fixed and markovian:
+            if self.transmission != "model":
+                raise ValueError("transmission is not configurable for Markovian models")
+            markovian, model = False, as_fixed_step_model(model)
         backend = self.backend
         if backend == "auto":
             backend = (
