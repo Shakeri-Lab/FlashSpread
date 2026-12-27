@@ -27,7 +27,7 @@ in version 2 and how to move from version 1.
 - **Memoryless propagation without stale rates.** Built-in SIS/SIR execution performs
   dense node rate and sampling work while propagating influence through the changed
   outgoing frontier.
-- **Ensembles.** `Ensemble` runs the SEIR model many times on one graph. Each run equals the
+- **Ensembles.** `Ensemble` runs the SEIR or SIR model many times on one graph. Each run equals the
   scalar run of the same episode, and ensembles with a common seed can be compared run by run.
 - **Scalable graph storage.** `GraphCSR` stores int32 incoming CSR, keeps unit weights
   symbolic, reconstructs COO only on request, and builds its outgoing transpose lazily.
@@ -177,6 +177,19 @@ trajectory = sim.run(until=30.0)
 print(trajectory.peak_infected)
 ```
 
+SIR can also run without the approximation of leaps. Fixed steps solve for the time of every
+infection, and without a latent period they repeat each step until nothing changes. The result
+is the exact solution for the random numbers drawn, whatever the step:
+
+```python
+sir = fs.SIRModel(beta=0.25, gamma=0.15)
+exact = fs.Simulator(graph, sir, seed=1, config=fs.EngineConfig(stepping="fixed"))
+print(exact.seed_infection(100).run(until=30.0).peak_infected)
+```
+
+`Ensemble` always runs SIR this way. With `SEIRModel(latent=fs.Fixed(0))`, an SIR process can have
+[all other features](#lockdowns-vaccines-and-other-holding-times) as well.
+
 To request batched Markovian execution on CUDA:
 
 ```python
@@ -186,7 +199,7 @@ sim = fs.Simulator(graph, model, device="cuda", seed=1, config=config)
 
 ### Many runs at once
 
-`Ensemble` runs the SEIR model many times on one graph. On a GPU the runs go side by side,
+`Ensemble` runs the SEIR or SIR model many times on one graph. On a GPU the runs go side by side,
 and on a CPU they take turns. Run `r` is the run that a `Simulator` with the same seed gives
 after `reset(episode=r)`, however many runs there are.
 
@@ -294,7 +307,7 @@ config = fs.EngineConfig(
     precision="fp32",       # fp32 | bf16_weights | mixed
     compact=False,
     batch_steps=None,       # steps per CUDA Graph replay: 50, or 10 fixed ones
-    stepping="auto",        # auto | adaptive | fixed (built-in SEIR only)
+    stepping="auto",        # auto | adaptive | fixed (built-in SEIR and SIR)
     time_step=None,         # fixed steps only; None derives it from the latent period
     epsilon=None,           # adaptive steps only: 0.03
     tau_max=None,           # adaptive steps only: 0.1 for renewal models, 1.0 for Markovian
@@ -315,6 +328,7 @@ The default policy is:
 | exact built-in SEIR, CPU | fixed steps in PyTorch |
 | exact built-in SEIR, CUDA | fixed steps in a CUDA Graph |
 | exact built-in SEIR with adaptive steps | PyTorch reference on CPU, fused CUDA Graph on CUDA |
+| SIR with `stepping="fixed"`, or in an `Ensemble` | as SEIR, without a latent period |
 | custom or modified renewal model | adaptive reference backend preserving model hooks |
 
 Engine keywords of `Simulator`, such as `epsilon=`, are deprecated and always select adaptive

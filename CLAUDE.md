@@ -127,6 +127,10 @@ rule. The README and `results/gpu_review_check/` have the accuracy and timings b
   log-normal one. Interventions use a node's random numbers from the fourth on, one per
   intervention, in the order of `model.interventions`.
 - A vaccination restarts the steps at its time (`_vaccinate`, `FixedStepBatch.vaccinate`).
+- Without a latent period (`_repeats`), a step is repeated until no infection time changes by
+  more than the solver's tolerance. Keep the old time then: the solver starts at the end of
+  the step, so later sources still nudge its result, and passes would never settle otherwise.
+  `SIRModel` becomes such an SEIR model in `config.as_fixed_step_model`.
 - Only fixed steps have these features. `SEIRModel.prepare`, which every adaptive engine calls,
   raises if the model has any.
 - The Triton interpreter accepts code that the compiler rejects.

@@ -80,7 +80,7 @@ def test_ensemble_guards():
     with pytest.raises(TypeError):
         fs.Ensemble(graph, model, True, device="cpu")
     for other, config in (
-        (fs.SIRModel(), None),
+        (fs.SISModel(), None),
         (model, fs.EngineConfig(stepping="adaptive")),
         (model, fs.EngineConfig(epsilon=0.03)),
     ):

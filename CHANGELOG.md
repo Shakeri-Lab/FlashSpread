@@ -2,6 +2,13 @@
 
 Seeded results change only in major versions, and every such change is listed here.
 
+## 2.2.0 (not released yet)
+
+No result of 2.1 changes.
+
+- Exact SIR: `EngineConfig(stepping="fixed")`, `Ensemble(graph, SIRModel(...))`, and
+  `SEIRModel(latent=Fixed(0))` solve for every infection time without the error of leaps.
+
 ## 2.1.0 (not released yet)
 
 New features of the SEIR model with fixed steps. No result of 2.0 changes.
