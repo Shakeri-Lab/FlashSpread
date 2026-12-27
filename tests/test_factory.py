@@ -263,7 +263,7 @@ def test_default_step_cap_follows_the_model_family():
 
     from flashspread import EngineConfig, GraphCSR, Simulator
     from flashspread.engines import create_engine, ensemble, markovian, renewal
-    from flashspread.engines import renewal_fused, renewal_tunable
+    from flashspread.engines import renewal_fused
 
     graph = GraphCSR(torch.tensor([[0, 1], [1, 0]]), 2)
     for model, default in ((SEIRModel(), 0.1), (SISModel(), 1.0)):
@@ -273,18 +273,16 @@ def test_default_step_cap_follows_the_model_family():
             legacy = {"use_cuda_graph": False, **options}
             engines = [
                 Simulator(graph, model, device="cpu", config=config).engine,
-                Simulator(graph, model, device="cpu", **legacy).engine,
                 create_engine(graph, model, device="cpu", **legacy),
                 create_ensemble_engine(graph, model, 2, device="cpu", **options),
                 ensemble.ReferenceEnsembleEngine(graph, model, 2, **options),
             ]
-            assert [engine.tau_max for engine in engines] == [expected] * 5
+            assert [engine.tau_max for engine in engines] == [expected] * 4
 
     # The CUDA classes cannot be built here, so check what they declare.
     for module, base, expected in (
         (renewal, "RenewalEngine", 0.1),
         (renewal_fused, "RenewalEngineFused", 0.1),
-        (renewal_tunable, "RenewalEngineTunable", 0.1),
         (markovian, "MarkovianEngine", 1.0),
         (ensemble, "EnsembleEngine", None),
     ):

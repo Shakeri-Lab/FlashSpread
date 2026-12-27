@@ -27,6 +27,7 @@ Example:
 
 from __future__ import annotations
 
+import warnings
 
 import numpy as np
 
@@ -86,9 +87,9 @@ class Simulator:
         engine: optional pre-built engine to use verbatim (escape hatch); when
             given, engine auto-selection is skipped. It keeps its own random
             stream unless ``seed`` is also given, which reseeds it.
-        **engine_kwargs: legacy keywords for the engine factory (e.g. ``epsilon``,
-            ``tau_max``, ``steps_per_launch``, ``use_cuda_graph``). They always select
-            adaptive steps.
+        **engine_kwargs: deprecated. Keywords for the engine factory, such as
+            ``epsilon`` or ``use_cuda_graph``. They always select adaptive steps; use
+            ``config`` instead.
 
     Note:
         CPU execution is a correctness/reference path for both engine families.
@@ -110,6 +111,13 @@ class Simulator:
             raise ValueError(
                 "pass either config=EngineConfig(...) or legacy engine keyword "
                 "arguments, not both"
+            )
+        if engine_kwargs:
+            warnings.warn(
+                "engine keywords of Simulator are deprecated and always select adaptive "
+                f"steps; pass config=EngineConfig(...) instead of {', '.join(engine_kwargs)}",
+                DeprecationWarning,
+                stacklevel=2,
             )
         if engine is not None and device is None and hasattr(engine, "device"):
             device = engine.device

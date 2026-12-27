@@ -1,9 +1,8 @@
 """
 FlashSpread: GPU-Accelerated Markovian and Non-Markovian Spreading Processes
 
-A unified framework for simulating stochastic spreading processes on complex
-networks, with a dual-engine architecture (sparse Markovian for SIS/SIR, fused
-dense renewal for age-dependent SEIR).
+Simulates stochastic spreading processes on complex networks: SEIR with
+realistic holding times, SIS and SIR, one run or many at a time.
 
 Quick start::
 
@@ -16,15 +15,15 @@ Quick start::
 
     print(traj.peak_infected, traj.final_attack_rate)
 
-``Simulator`` picks the right engine for the model. Power users can reach the
-full engine zoo directly via ``flashspread.engines``.
+``Simulator`` picks the right engine for the model, and ``Ensemble`` computes many
+runs together. Power users can reach the full engine zoo via ``flashspread.engines``.
 """
 
 from __future__ import annotations
 
 import importlib
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 __author__ = "Heman Shakeri"
 __email__ = "hs9hd@virginia.edu"
 

@@ -5,8 +5,9 @@
 FlashSpread simulates stochastic SIS, SIR, and renewal SEIR dynamics on sparse graphs.
 It provides CPU reference execution for correctness and development, Triton/CUDA fast
 paths for large workloads, fixed-step SEIR runs that keep every event time, adaptive
-Bernoulli tau-leaping for all models, and graph-reusing ensembles with independent
-trajectories.
+Bernoulli tau-leaping for all models, and ensembles of many runs on one graph. The
+[changelog](https://github.com/Shakeri-Lab/FlashSpread/blob/main/CHANGELOG.md) says what is new
+in version 2 and how to move from version 1.
 
 ## Highlights
 
@@ -267,9 +268,8 @@ The default policy is:
 | exact built-in SEIR with adaptive steps | PyTorch reference on CPU, fused CUDA Graph on CUDA |
 | custom or modified renewal model | adaptive reference backend preserving model hooks |
 
-Legacy `Simulator` engine keywords remain supported and always select adaptive steps. A call
-must use either `config=EngineConfig(...)` or legacy engine keywords, not both. Power users
-can call `create_markovian_engine`, `create_renewal_engine`, `create_ensemble_engine`, or
+Engine keywords of `Simulator`, such as `epsilon=`, are deprecated and always select adaptive
+steps; use `config=EngineConfig(...)`. Power users can call `create_markovian_engine`, `create_renewal_engine`, `create_ensemble_engine`, or
 `create_engine` from `flashspread.engines` directly.
 
 Active compaction is restricted to fused CUDA Graph execution with thread traversal.
@@ -476,7 +476,8 @@ before each target, not phases observed along one simulated trajectory. Renewal 
 fractions `(S, E, I, R)` are `(0.98, 0.01, 0.01, 0)`,
 `(0.45, 0.15, 0.25, 0.15)`, and `(0.05, 0.02, 0.03, 0.90)`; SIS infected fractions are
 `0.01`, `0.25`, and `0.03`. Regular cases use a seeded exact-simple circulant, not a
-uniform random-regular sample. Renewal and ensemble cases use adaptive steps with
+uniform random-regular sample. In a circulant, neighbors have nearby numbers, which suits the
+cache: on a random regular graph an adaptive step took 1.2 to 3.1 times as long. Renewal and ensemble cases use adaptive steps with
 `tau_max=1.0`, the default when they were recorded. Timings exclude construction, checkpoint
 restoration, and warmup.
 
@@ -486,28 +487,27 @@ compute-bound or memory-bound classification is asserted.
 
 ### Fixed and adaptive steps on a GPU
 
-Wall time of `run(until=80)` for the SEIR model of the quick start, from 1% exposed. The fixed
-steps are those of version 1, one day long; version 2 has not been timed yet:
+Wall time of `run(until=80)` for the SEIR model of the quick start, from 1% exposed. **These are
+the fixed steps of version 1, one day long. Version 2 has not been timed yet:** it takes half as
+many steps, reads each edge once, and draws its random numbers in one kernel.
 
-| Graph | Nodes | Adaptive | Fixed | Speedup |
-|---|---:|---:|---:|---:|
-| random regular, degree 8 | 10,000 | 16.1 ms | 1.16 ms | 13.9x |
-| random regular, degree 8 | 1,000,000 | 92.9 ms | 3.04 ms | 30.6x |
-| random regular, degree 8 | 10,000,000 | 1,052 ms | 44.6 ms | 23.6x |
-| Barabasi-Albert `m=4` | 1,000,000 | 434 ms | 14.4 ms | 30.1x |
+| Graph | Nodes | Adaptive | Fixed | Setup of a fixed run | Speedup, with setup |
+|---|---:|---:|---:|---:|---:|
+| random regular, degree 8 | 10,000 | 16.6 ms | 1.26 ms | 3.42 ms | 3.6x |
+| random regular, degree 8 | 1,000,000 | 93.1 ms | 3.06 ms | 3.09 ms | 15x |
+| random regular, degree 8 | 10,000,000 | 1,054 ms | 44.6 ms | 10.2 ms | 19x |
+| Barabasi-Albert `m=4` | 1,000,000 | 435 ms | 14.8 ms | 3.08 ms | 24x |
 
-A fixed step costs about as much as an adaptive one (0.9 to 1.4 times). The speedup comes from
-taking 80 steps instead of 1,550 to 2,800. In 200 fixed-step runs with 10,000 nodes, the mean
-peak differs from 3,000 exact simulations by 0.01% of the population (standard error 0.03%),
-and half of all infections are reached 0.04 days earlier (standard error 0.02).
+The speedup comes from taking 80 steps instead of 1,550 to 2,800. Setup is the time for the
+initial condition, which is where fixed steps draw their random numbers; with adaptive steps it
+takes about 0.5 ms.
 
-This was measured at commit `0b27b44` on one NVIDIA GH200 with PyTorch 2.14.1+cu130 and Triton
-3.8.0. Times are medians of three runs after a warmup and exclude setting the initial
-condition, which is where fixed steps draw their random numbers. The recorded output is in
-`results/gpu_review_check/`. To repeat it:
+This was measured at commit `e1335fd` on one NVIDIA GH200 with PyTorch 2.14.1+cu130 and Triton
+3.8.0. Times are medians of three runs after a warmup. The recorded output is in
+`results/gpu_review_check/`. To time the present version, with ensembles, run:
 
 ```bash
-python experiments/gpu_review_check.py --parts stepper
+python experiments/gpu_release_check.py --parts timing
 ```
 
 ## Reproducing the acceptance runs
@@ -546,12 +546,7 @@ algorithmic traffic and storage. They do not substitute for measured HBM counter
 python -m pytest
 python -m pytest -m gpu       # requires an installed [gpu] extra and CUDA device
 
-ruff check flashspread tests \
-  experiments/benchmark_acceptance.py \
-  experiments/benchmark_markovian.py \
-  experiments/benchmark_ensemble.py \
-  experiments/perf_model.py \
-  experiments/ensemble_perf_model.py
+ruff check flashspread tests examples experiments
 ```
 
 CUDA/Triton tests skip automatically when a GPU is unavailable. The suite collects
@@ -561,11 +556,15 @@ PyTorch 2.16.0+cpu, Triton 3.9.0). Counts depend on the environment, so they are
 with it.
 
 Every push to `main`, every pull request, and a weekly schedule run Ruff and the CPU suite
-on Python 3.10-3.12
+on Python 3.10-3.13
 ([`.github/workflows/ci.yml`](https://github.com/Shakeri-Lab/FlashSpread/blob/main/.github/workflows/ci.yml)),
-and publishing to PyPI reuses that workflow as a gate. GPU coverage is not reachable from
-CI: submit [`slurm/run_gpu_validation.sbatch`](https://github.com/Shakeri-Lab/FlashSpread/blob/main/slurm/run_gpu_validation.sbatch),
-which runs the whole `gpu` selection and writes a JSON report.
+and publishing to PyPI reuses that workflow as a gate. CI has no GPU, so a release also needs a
+record of a successful run of
+[`experiments/gpu_release_check.py`](https://github.com/Shakeri-Lab/FlashSpread/blob/main/experiments/gpu_release_check.py)
+for exactly its source, in `results/release/`. The script runs all GPU tests, compares with
+exact simulation, and measures run times;
+[`slurm/run_gpu_release_check.sbatch`](https://github.com/Shakeri-Lab/FlashSpread/blob/main/slurm/run_gpu_release_check.sbatch)
+submits it.
 
 A handful of tests execute real Triton kernels through `TRITON_INTERPRET=1` to get
 device-free kernel coverage. That interpreter is not uniformly capable across supported

@@ -1,0 +1,3 @@
+# The tests also need experiments/, slurm/ and the workflows, which are not part of the package.
+prune tests
+include CHANGELOG.md CITATION.cff

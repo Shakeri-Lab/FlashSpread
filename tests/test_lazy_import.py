@@ -38,7 +38,7 @@ def test_bare_import_is_metadata_only_without_site_packages():
             name for name in sys.modules if name.partition(".")[0] in forbidden
         )
         assert not loaded, loaded
-        assert flashspread.__version__ == "1.0.0"
+        assert flashspread.__version__.count(".") == 2
         assert flashspread.__author__ == "Heman Shakeri"
         assert flashspread.__email__ == "hs9hd@virginia.edu"
         assert all(

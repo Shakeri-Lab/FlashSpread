@@ -33,8 +33,8 @@ trajectory = (
 
 Rules for public API work:
 
-- Prefer `EngineConfig` for new configuration. Legacy `**engine_kwargs` remain for
-  compatibility, but callers cannot combine them with `config=`.
+- Prefer `EngineConfig` for new configuration. `Simulator(**engine_kwargs)` is deprecated, and
+  callers cannot combine it with `config=`.
 - Keep direct engine classes and factory functions available for power users, tests, and
   benchmarks. Do not make them the recommended introductory API.
 - `Simulator` is intentionally scalar. Many runs on one graph use `Ensemble`, which takes
@@ -271,17 +271,13 @@ CPU/development checks:
 ```bash
 python -m pip install -e ".[dev]"
 python -m pytest
-ruff check flashspread tests examples \
-  experiments/benchmark_acceptance.py \
-  experiments/benchmark_markovian.py \
-  experiments/benchmark_ensemble.py \
-  experiments/perf_model.py \
-  experiments/ensemble_perf_model.py
+ruff check flashspread tests examples experiments
 ```
 
-For GPU tests, install `.[dev,gpu]` and run `python -m pytest -m gpu`, or submit
-`slurm/run_gpu_validation.sbatch`, which runs the whole `gpu` selection and writes a JSON
-report to shared storage. The latest complete local run collects **495 tests**: the full
+For GPU tests, install `.[dev,gpu]` and run `python -m pytest -m gpu`. Before a release, submit
+`slurm/run_gpu_release_check.sbatch` and commit the record that it writes to
+`results/release/`. The record holds a digest of `flashspread/`, and `publish.yml` refuses to
+publish any other source. List every change of seeded results in `CHANGELOG.md`. The latest complete local run collects **495 tests**: the full
 invocation reports **435 passed, 60 skipped**, and `-m "not gpu"` (what CI runs) reports
 **435 passed, 2 skipped, 58 deselected**. Measured on Python 3.12.3, PyTorch 2.16.0+cpu,
 Triton 3.9.0. Quote the environment whenever you quote the counts — the skip total moves
@@ -320,20 +316,18 @@ Evidence rules:
   `N * replicas / step wall time`. Neither metric is realized transitions or unique nodes.
 - The regular acceptance workload is a seeded circulant; say so explicitly.
 - Construction, checkpoint restoration, and warmup are outside the timed target.
-- `experiments/benchmark_roofline.py` is historical synthetic exploration, not production
-  characterization. Nsight Compute failed with `ERR_NVGPUCTRPERM`; do not assert a
-  compute-bound or memory-bound roofline classification without hardware counters.
+- Nsight Compute failed with `ERR_NVGPUCTRPERM`; do not assert a compute-bound or
+  memory-bound roofline classification without hardware counters.
 - `results/acceptance/<case>-<commit>.json` is the current evidence set, produced by
   `slurm/run_acceptance_matrix.sbatch` (all ten documented measurements, one array task
   each, pinned to `-C a100_80gb`). Each file records the commit, a source digest, the
   environment and clock/throttle samples either side of the timed work, and the harness
   refuses to run against a worktree that does not match HEAD.
-- `results/gpu_review_check/` holds the output of `experiments/gpu_review_check.py`: fixed
-  against adaptive steps, both against exact simulation, and the circulant against a random
-  regular graph.
-- `results/speed_check/` and `logs/a100_final_*.json` are historical measurements from
-  older pipelines. Prefer `results/acceptance/`. `logs/` is ignored; never force-add the
-  whole directory.
+- `results/gpu_review_check/` holds measurements of version 1: fixed against adaptive steps,
+  both against exact simulation, and the circulant against a random regular graph.
+- `results/release/` holds the records of `experiments/gpu_release_check.py`.
+- Scripts and results of older pipelines, among them those behind the submitted article, are at
+  commit `db0928d`. `logs/` is ignored; never force-add the whole directory.
 
 ## Repository layout
 
