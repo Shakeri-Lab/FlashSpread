@@ -8,15 +8,22 @@ import torch
 
 from ..core.graph import GraphCSR
 from ..core.host_rng import feistel_widths
+from ..core.optimizations import apply_permutation_to_graph
 
 # Entries per program: in kernels that work node by node, and in the solve kernel.
 _BLOCK = 1024
 _LIST_BLOCK = 128
+# Edges that the screen kernel reads at a time for each of its 128 nodes.
+_LANES = 1
 # Programs that share the list of nodes to solve for, and the counting.
 _LIST_PROGRAMS = 4096
 _COUNT_PROGRAMS = 512
-# Up to this many entries, solving right after the screen beats a launch of its own.
+# Up to this many entries, solving right after the screen beats a launch of its own. With
+# hubs, a program waits longer for the node with the most sources.
 _MAX_SOLVED_AT_ONCE = 1 << 20
+_MAX_SOLVED_AT_ONCE_WITH_HUBS = 1 << 18
+# A hub has more sources than this, and more than four times the average.
+_HUB = 64
 # Asking whether the epidemic is over makes the GPU wait. Do it once per this many entries.
 _ENTRIES_PER_CHECK = 1 << 19
 
@@ -38,6 +45,11 @@ class FixedStepBatch:
 
     Arrays hold ``num_nodes * num_runs`` entries, run after run for each node. See
     ``core/flash_fixed_step_kernel.py`` for what the kernels do.
+
+    A program works on 128 nodes until the one with the most sources is done. On graphs with
+    hubs, nodes are therefore stored by falling number of sources, and each hub has a program
+    of its own. ``numbers`` then holds the number of the node at each place, and ``places``
+    the place of each node. Both are ``None`` if nodes are stored in their natural order.
     """
 
     def __init__(
@@ -46,7 +58,7 @@ class FixedStepBatch:
         process: Process,
         num_runs: int = 1,
         *,
-        traversal: str = "thread",
+        traversal: str = "auto",
         window: int = 0,
     ):
         from ..core import flash_fixed_step_kernel as kernels
@@ -55,10 +67,12 @@ class FixedStepBatch:
         self.device, self.num_nodes = graph.row_ptr.device, graph.num_nodes
         self.num_entries = self.num_nodes * num_runs
         self._kernels = kernels
-        # (first node, nodes, nodes per program, edges and runs at a time)
-        nodes, edges = (128, 1) if traversal == "thread" else (8, 32)
-        self._tiles = [(0, self.num_nodes, nodes, edges, 1)]
-        self._listed = self.num_entries > _MAX_SOLVED_AT_ONCE
+        hubs = self._arrange_nodes(traversal)
+        # (first place, nodes, nodes per program, edges and runs at a time)
+        self._tiles = [(0, hubs, 1, 512, 1), (hubs, self.num_nodes - hubs, 128, _LANES, 1)]
+        self._tiles = [tile for tile in self._tiles if tile[1]]
+        at_once = _MAX_SOLVED_AT_ONCE_WITH_HUBS if hubs else _MAX_SOLVED_AT_ONCE
+        self._listed = self.num_entries > at_once
 
         def entries(*shape, dtype=torch.float32) -> torch.Tensor:
             return torch.empty((self.num_entries, *shape), device=self.device, dtype=dtype)
@@ -68,7 +82,7 @@ class FixedStepBatch:
         self._window = entries(3 if process.age_dependent else 2)
         self._dose = entries(dtype=torch.float32 if graph.has_weights else torch.int32)
         self._list = entries(dtype=torch.int32) if self._listed else self._dose
-        # Infection times solved for in the last step, and infections withdrawn.
+        # Nodes put on the list in the last step, and others whose infection time has changed.
         self._counter = torch.zeros(2, device=self.device, dtype=torch.int32)
         self._step = torch.zeros(1, device=self.device, dtype=torch.int32)
         self._origin = torch.zeros(1, device=self.device, dtype=torch.float32)
@@ -90,6 +104,29 @@ class FixedStepBatch:
                         self._launch_step(offset)
                     self._step.add_(window)
 
+    def _arrange_nodes(self, traversal: str) -> int:
+        """Decide how nodes are stored. Returns the number of hubs, which come first."""
+        graph = self.graph
+        sources = graph.row_ptr[1:] - graph.row_ptr[:-1]
+        limit = max(_HUB, 4.0 * graph.num_edges / graph.num_nodes)
+        hubs = 0 if traversal == "thread" else int((sources > limit).sum())
+        self.numbers = self.places = None
+        if hubs or traversal == "degree":
+            order = torch.argsort(sources, descending=True, stable=True)
+            row_ptr, col_ind, weights = apply_permutation_to_graph(
+                graph.row_ptr,
+                graph.col_ind,
+                graph.weights_storage if graph.has_weights else None,
+                order,
+            )
+            self.graph = GraphCSR.from_csr(row_ptr, col_ind, weights=weights)
+            self.numbers = order.to(torch.int32)
+            self.places = torch.empty_like(self.numbers)
+            self.places[order] = torch.arange(
+                graph.num_nodes, device=self.device, dtype=torch.int32
+            )
+        return hubs
+
     # ---- the start of a run ------------------------------------------------
     def draw(self, keys: list[int]) -> None:
         """Return every run to time zero, with the random numbers of its key."""
@@ -106,8 +143,10 @@ class FixedStepBatch:
                 key_ptr=torch.tensor(keys, device=self.device, dtype=torch.int64),
                 laws_ptr=self._laws,
                 ndtri_table_ptr=self._ndtri_table,
+                numbers_ptr=self._dose if self.numbers is None else self.numbers,
                 num_entries=self.num_entries,
                 num_runs=self.num_runs,
+                REORDERED=self.numbers is not None,
                 BLOCK_SIZE=_BLOCK,
                 enable_fp_fusion=True,
             )
@@ -128,6 +167,7 @@ class FixedStepBatch:
                 infectious_ptr=self.infectious,
                 infected_at_ptr=self.infected_at,
                 order_key_ptr=torch.tensor(order_keys, device=self.device, dtype=torch.int64),
+                places_ptr=self._dose if self.places is None else self.places,
                 first=first,
                 count=count,
                 state=state,
@@ -135,6 +175,7 @@ class FixedStepBatch:
                 num_runs=self.num_runs,
                 low_bits=low_bits,
                 high_bits=high_bits,
+                REORDERED=self.places is not None,
                 BLOCK_SIZE=_BLOCK,
             )
         self.is_over = False
@@ -219,7 +260,10 @@ class FixedStepBatch:
         )
         cdiv = kernels.triton.cdiv
         for first_node, num_nodes, nodes, lanes, runs in self._tiles:
-            then = "count" if in_the_end else "list" if self._listed else "solve"
+            # A hub on the list would keep all nodes of its block waiting.
+            then = "list" if self._listed and nodes > 1 else "solve"
+            if in_the_end:
+                then = "count"
             self._launch(
                 kernels._fixed_step_screen_kernel,
                 (cdiv(num_nodes, nodes), cdiv(self.num_runs, runs)),

@@ -18,7 +18,7 @@ POINTERS = {
     "*fp32": "latent infectious infected_at origin window weight times",
     "*fp64": "laws ndtri_table",
     "*i64": "key order_key",
-    "*i32": "threshold step counter row source list reached",
+    "*i32": "threshold step counter row source list reached numbers places",
 }
 TYPES = {f"{name}_ptr": kind for kind, names in POINTERS.items() for name in names.split()}
 TYPES.update(dict.fromkeys(
@@ -27,8 +27,10 @@ TYPES.update(dict.fromkeys(
 
 
 def _variants():
-    yield "draw", kernels._fixed_step_draw_kernel, dict(BLOCK_SIZE=1024), True
-    yield "seed", kernels._fixed_step_seed_kernel, dict(BLOCK_SIZE=1024), False
+    for reordered in (False, True):
+        constants = dict(REORDERED=reordered, BLOCK_SIZE=1024)
+        yield f"draw, {reordered}", kernels._fixed_step_draw_kernel, constants, True
+        yield f"seed, {reordered}", kernels._fixed_step_seed_kernel, constants, False
     yield "count", kernels._fixed_step_count_kernel, dict(NODES=128, RUNS=1, TIMES=128), False
     yield "count, 8 runs", kernels._fixed_step_count_kernel, dict(NODES=16, RUNS=8, TIMES=32), False
     for weights, age in itertools.product((False, True), repeat=2):

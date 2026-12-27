@@ -481,6 +481,7 @@ class Window:
 torch.cuda.device = torch.cuda.graph = contextlib.nullcontext
 torch.cuda.CUDAGraph = Window
 batch._LIST_PROGRAMS = 2        # so that a program works on several blocks of the list
+batch._HUB = 12                 # the weighted graph has two hubs, but none this large
 batch._ENTRIES_PER_CHECK = 1    # look after every window whether the epidemic is over
 
 age_dependent, n = {age_dependent}, {n}
@@ -491,9 +492,11 @@ for graph, beta, latent in ((weighted, 0.1, dict()), (unit, 0.3, dict(mean_ei=0.
                    transmission_mode="age_dependent" if age_dependent else "constant")
     results = []
     for strategy, listed, window in (
-        (None, False, 0), ("thread", False, 4), ("thread", True, 4), ("warp", False, 0)
+        (None, False, 0), ("thread", False, 0), ("thread", True, 4),
+        ("degree", False, 4), ("degree", True, 0),
     ):
         batch._MAX_SOLVED_AT_ONCE = 0 if listed else 1 << 20
+        batch._MAX_SOLVED_AT_ONCE_WITH_HUBS = batch._MAX_SOLVED_AT_ONCE
         options = dict(time_step=0.9, seed=3)
         if strategy is None:
             engine = RenewalEngineFixedStep(graph, model, **options)
@@ -504,17 +507,21 @@ for graph, beta, latent in ((weighted, 0.1, dict()), (unit, 0.3, dict(mean_ei=0.
             )
             if window:
                 engine._batch._captured.batch = engine._batch
+            assert (engine._batch._tiles[0][2:4] == (1, 512)) == (
+                strategy == "degree" and graph is weighted
+            )
         engine.set_initial_state(*_mixed_start(n))
         engine.simulate_until(8.2)
         engine.seed_infection(5)       # a change during the run
         engine.simulate_until({until})
         times = torch.stack([getattr(engine, name) for name in EVENTS])
-        results.append((times, engine.counts_at([0.0, 3.3, 8.2, {until}] * 9)))
+        others = engine.age, engine.infection_time_errors(), engine.state
+        results.append((times, engine.counts_at([0.0, 3.3, 8.2, {until}] * 9), others))
         if strategy is not None and {until} > 100:
             assert engine._batch.is_over
-    (reference, counts), others = results[0], results[1:]
+    (reference, counts, observed), others = results[0], results[1:]
     assert int(counts[3, 0]) < 0.8 * n, counts[3]
-    for times, counted in others:
+    for times, counted, values in others:
         assert torch.equal(torch.isinf(times), torch.isinf(reference))
         if age_dependent:              # logarithms differ in the last bits
             finite = torch.isfinite(times)
@@ -523,6 +530,7 @@ for graph, beta, latent in ((weighted, 0.1, dict()), (unit, 0.3, dict(mean_ei=0.
         else:
             assert torch.equal(times, reference)
             assert torch.equal(counted, counts)
+            assert all(map(torch.equal, values, observed))
 """
 
 
@@ -556,11 +564,13 @@ def test_a_gpu_gives_the_same_bits_as_a_cpu(transmission, weighted, monkeypatch)
     for device, listed, options in (
         ("cpu", False, {}),
         ("cuda", False, dict(backend="reference")),
-        ("cuda", False, dict(execution="eager", traversal="warp")),
+        ("cuda", False, dict(execution="eager", traversal="degree")),
         ("cuda", False, dict(execution="cuda_graph", traversal="thread", batch_steps=4)),
         ("cuda", True, dict(execution="cuda_graph")),
+        ("cuda", True, dict(execution="cuda_graph", traversal="degree")),
     ):
-        monkeypatch.setattr(batch, "_MAX_SOLVED_AT_ONCE", 0 if listed else 1 << 20)
+        for limit in ("_MAX_SOLVED_AT_ONCE", "_MAX_SOLVED_AT_ONCE_WITH_HUBS"):
+            monkeypatch.setattr(batch, limit, 0 if listed else 1 << 20)
         config = EngineConfig(stepping="fixed", transmission=transmission, **options)
         sim = fs.Simulator(graph.csr.to(device), model, device=device, seed=3, config=config)
         sim.seed_infection(50)
@@ -628,11 +638,11 @@ def test_config_resolves_to_the_fixed_step_family():
         "time_step": None,
     }
     plan = _plan(
-        "cuda", execution="eager", traversal="warp", transmission="age_dependent",
+        "cuda", execution="eager", traversal="degree", transmission="age_dependent",
         batch_steps=3, time_step=0.5,
     )
     assert plan.options["use_cuda_graph"] is False
-    assert plan.options["csr_strategy"] == "warp"
+    assert plan.options["csr_strategy"] == "degree"
     assert plan.options["transmission_mode"] == "age_dependent"
     assert (plan.options["steps_per_launch"], plan.options["time_step"]) == (3, 0.5)
     assert _plan("cpu").options["use_fused"] is False
@@ -664,7 +674,7 @@ def test_auto_takes_fixed_steps_for_the_built_in_seir_model_only():
         assert _family(_model(), device, stepping="adaptive") == "renewal"
         assert _family(Custom(), device) == "renewal"
         assert _family(fs.SISModel(), device) == _family(fs.SIRModel(), device) == "markovian"
-    options = dict(execution="eager", traversal="warp", transmission="age_dependent")
+    options = dict(execution="eager", traversal="degree", transmission="age_dependent")
     assert _family(_model(), batch_steps=2, **options) == "fixed_step"
 
     graph = _graph(_contacts(50))
@@ -686,6 +696,7 @@ def test_auto_takes_fixed_steps_for_the_built_in_seir_model_only():
         {"compact": True},
         {"precision": "mixed"},
         {"traversal": "merge"},
+        {"traversal": "warp"},
         {"nodes_per_block": 4},
     ],
     ids=lambda options: next(iter(options)),
@@ -700,6 +711,8 @@ def test_adaptive_settings_select_adaptive_steps_or_are_rejected(options):
 def test_config_rejects_impossible_steps():
     for options, message in (
         ({"stepping": "adaptive", "time_step": 1.0}, "time_step has no effect"),
+        ({"stepping": "adaptive", "traversal": "degree"}, "'degree' has no effect"),
+        ({"epsilon": 0.03, "traversal": "degree"}, "do not support epsilon"),
         ({"stepping": "leap"}, "stepping must be one of"),
         ({"time_step": 0.0}, "time_step must be positive"),
     ):
@@ -719,7 +732,7 @@ def test_config_rejects_unsupported_models_and_devices():
     for device, options in (
         ("cpu", {"backend": "fused"}),
         ("cpu", {"execution": "cuda_graph"}),
-        ("cpu", {"traversal": "warp"}),
+        ("cpu", {"traversal": "degree"}),
         ("cuda", {"backend": "reference", "execution": "cuda_graph"}),
     ):
         with pytest.raises(ValueError):

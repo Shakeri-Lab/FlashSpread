@@ -133,15 +133,22 @@ if _HAS_TRITON:
         key_ptr,
         laws_ptr,
         ndtri_table_ptr,
+        numbers_ptr,
         num_entries,
         num_runs,
+        REORDERED: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
-        """Return to time zero, with everyone susceptible and new random numbers."""
+        """Return to time zero, with everyone susceptible and new random numbers.
+
+        The random numbers belong to a node's number, wherever the node is stored.
+        """
         entry = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = entry < num_entries
         node = entry // num_runs
         key = tl.load(key_ptr + (entry - node * num_runs), mask=mask, other=0)
+        if REORDERED:
+            node = tl.load(numbers_ptr + node, mask=mask, other=0)
         step: tl.constexpr = 0x9E3779B97F4A7C15
         word = node.to(tl.uint64) * 0xD1B54A32D192ED03 + key.to(tl.uint64)
 
@@ -192,6 +199,7 @@ if _HAS_TRITON:
         infectious_ptr,
         infected_at_ptr,
         order_key_ptr,
+        places_ptr,
         first,
         count,
         state,
@@ -199,6 +207,7 @@ if _HAS_TRITON:
         num_runs,
         low_bits,
         high_bits,
+        REORDERED: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
         """Move ``count`` random nodes of every run into ``state`` at time zero."""
@@ -207,6 +216,8 @@ if _HAS_TRITON:
         mask = position < count
         key = tl.load(order_key_ptr + run).to(tl.uint64)
         node = _random_node(first + position, mask, key, num_nodes, low_bits, high_bits)
+        if REORDERED:
+            node = tl.load(places_ptr + node, mask=mask, other=0)
         entry = node * num_runs + run
         infected = tl.where(state >= 1, mask, False)
         tl.store(infected_at_ptr + entry, 0.0, mask=infected)
@@ -582,8 +593,8 @@ if _HAS_TRITON:
             flag = tl.reshape(solve.to(tl.int32), [NODES * RUNS])
             number = tl.sum(flag, axis=0)
             if number > 0:
-                slot = tl.atomic_add(counter_ptr, number)
                 if THEN == "solve":
+                    tl.atomic_add(counter_ptr + 1, number)
                     moment = _solve_times(
                         first, degree, run[None, None, :], solve, threshold, back, stop,
                         num_runs, source_ptr, weight_ptr, window_ptr, time_step, beta, mu,
@@ -592,6 +603,7 @@ if _HAS_TRITON:
                     )
                     tl.store(infected_at_ptr + entry, moment, mask=solve)
                 else:
+                    slot = tl.atomic_add(counter_ptr, number)
                     slot = slot + tl.cumsum(flag, axis=0) - flag
                     entries = tl.reshape(entry, [NODES * RUNS])
                     tl.store(list_ptr + slot, entries, mask=flag > 0)

@@ -121,6 +121,11 @@ class RenewalEngineFixedStep:
     #: Internal steps advanced by one call to :meth:`step`.
     steps_per_launch = 1
 
+    # The GPU engine may store nodes in another order. These are then the number of the node
+    # at each place, and the place of each node. Everything with a leading underscore is in
+    # the order of places, and all results are in the order of numbers.
+    _numbers = _places = None
+
     def __init__(
         self,
         graph,
@@ -162,6 +167,7 @@ class RenewalEngineFixedStep:
 
     def _allocate(self) -> None:
         """Make room for what is stored about each node."""
+        self._contacts = self.graph
 
         def per_node(dtype=torch.float32) -> torch.Tensor:
             return torch.empty(self.num_nodes, device=self.device, dtype=dtype)
@@ -246,6 +252,7 @@ class RenewalEngineFixedStep:
         """
         if nodes is None:
             nodes = torch.arange(self.num_nodes, device=self.device)
+            nodes = nodes if self._numbers is None else self._numbers.to(torch.int64)
         counter = nodes * STREAM_STRIDE + self._draw_key()
         return [
             _splitmix_uniform_(counter, torch.empty_like(counter, dtype=torch.float64))
@@ -323,8 +330,11 @@ class RenewalEngineFixedStep:
             count,
             device=self.device,
         )
-        if self._now > 0.0:  # These nodes may have used their random numbers already.
-            threshold, latent, infectious = self._uniform_draws(nodes)
+        draws = self._uniform_draws(nodes) if self._now > 0.0 else None
+        if self._places is not None:
+            nodes = self._places[nodes].to(torch.int64)
+        if draws is not None:  # These nodes may have used their random numbers already.
+            threshold, latent, infectious = draws
             self._threshold[nodes] = self._thresholds(threshold)
             self._latent[nodes] = _log_normal(latent, *self._latent_law).float()
             self._infectious[nodes] = _log_normal(infectious, *self._infectious_law).float()
@@ -349,7 +359,10 @@ class RenewalEngineFixedStep:
             device=self.device,
             initial_age=initial_age,
         )
-        entered = self._clock() - (torch.zeros_like(self._latent) if age is None else age)
+        age = torch.zeros_like(self._latent) if age is None else age
+        if self._numbers is not None:
+            state, age = state[self._numbers], age[self._numbers]
+        entered = self._clock() - age
         self._interrupt()
         self._infected_at.copy_(torch.where(state >= 1, entered, math.inf))
         # Until they are drawn, mark which holding times are over and which are not.
@@ -540,27 +553,27 @@ class RenewalEngineFixedStep:
         In integer units.
         """
         dose = self._emitted(self._window, when)
-        weights = self.graph.weights_storage if self.graph.has_weights else None
+        weights = self._contacts.weights_storage if self._contacts.has_weights else None
         if weights is None:
             dose = _to_units(dose)
         if nodes is not None and 4 * nodes.numel() < self.num_nodes:
             row, edges = self._incoming(nodes)
-            units = dose[self.graph.col_ind[edges]]
+            units = dose[self._contacts.col_ind[edges]]
             if weights is not None:
                 units = _to_units(weights[edges] * units)
             return units.new_zeros(nodes.numel()).index_add_(0, row, units)
         # Sums of integers stay exact in fp64, for which PyTorch has a fast reduction.
         if weights is None:
-            units = dose.to(torch.float64).index_select(0, self.graph.col_ind)
+            units = dose.to(torch.float64).index_select(0, self._contacts.col_ind)
         else:
-            units = _to_units(weights * dose.index_select(0, self.graph.col_ind))
-        received = _sum_per_row(self.graph, units.to(torch.float64)).to(torch.int64)
+            units = _to_units(weights * dose.index_select(0, self._contacts.col_ind))
+        received = _sum_per_row(self._contacts, units.to(torch.float64)).to(torch.int64)
         return received if nodes is None else received[nodes]
 
     def _incoming(self, nodes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Positions of the edges into ``nodes``, and for each edge the index of its node."""
-        first = self.graph.row_ptr[nodes].to(torch.int64)
-        degree = self.graph.row_ptr[nodes + 1] - first
+        first = self._contacts.row_ptr[nodes].to(torch.int64)
+        degree = self._contacts.row_ptr[nodes + 1] - first
         row = torch.repeat_interleave(torch.arange(nodes.numel(), device=self.device), degree)
         shift = first - torch.cumsum(degree, 0) + degree
         return row, shift[row] + torch.arange(row.numel(), device=self.device)
@@ -571,13 +584,14 @@ class RenewalEngineFixedStep:
         marked[sources] = 1
         row, edges = self._incoming(nodes)
         found = marked.new_zeros(nodes.numel())
-        return found.index_add_(0, row, marked[self.graph.col_ind[edges]]) > 0
+        return found.index_add_(0, row, marked[self._contacts.col_ind[edges]]) > 0
 
     def _sources(self, nodes: torch.Tensor):
         """What :meth:`_receive` needs to know about the edges into ``nodes``."""
         row, edges = self._incoming(nodes)
-        weight = self.graph.weights_storage[edges] if self.graph.has_weights else None
-        return nodes.numel(), row, self._window[self.graph.col_ind[edges]], weight
+        graph = self._contacts
+        weight = graph.weights_storage[edges] if graph.has_weights else None
+        return nodes.numel(), row, self._window[graph.col_ind[edges]], weight
 
     def _receive(self, sources, when: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Dose in integer units received by each node by its own time, and its rate."""
@@ -625,7 +639,12 @@ class RenewalEngineFixedStep:
             self._infected_at > self._clock(), math.inf
         )
         infectious_at = infected_at + self._latent
-        return infected_at, infectious_at, infectious_at + self._infectious
+        times = infected_at, infectious_at, infectious_at + self._infectious
+        return tuple(map(self._by_number, times))
+
+    def _by_number(self, values: torch.Tensor) -> torch.Tensor:
+        """Values of all nodes, from the order of their places to that of their numbers."""
+        return values if self._places is None else values[self._places]
 
     @property
     def state(self) -> torch.Tensor:
@@ -701,15 +720,17 @@ class RenewalEngineFixedStep:
             gap = (self._threshold[nodes] - received).to(torch.float32) / DOSE_UNITS
             errors[nodes] = gap.abs() / rate.clamp_min(torch.finfo(torch.float32).tiny)
         self._window = window
-        return errors.clamp_(max=2.0 * self._length)
+        return self._by_number(errors.clamp_(max=2.0 * self._length))
 
 
 class RenewalEngineFixedStepFused(RenewalEngineFixedStep):
     """:class:`RenewalEngineFixedStep` on CUDA, with two or three Triton kernels per step.
 
     Args:
-        csr_strategy: ``"thread"`` reads one edge per node at a time, ``"warp"`` 32.
-            ``"auto"`` takes ``"warp"`` if the largest in-degree is well above the mean.
+        csr_strategy: ``"degree"`` works on nodes in order of their number of sources,
+            with a program for each hub, and ``"thread"`` in their natural order. ``"auto"``
+            takes ``"degree"`` if there are hubs: nodes with more than 64 sources and more
+            than four times the average. The result is the same.
         use_cuda_graph: replay captured windows of ``steps_per_launch`` steps instead
             of launching every step from Python. The result is the same.
         steps_per_launch: steps per captured window.
@@ -735,9 +756,9 @@ class RenewalEngineFixedStepFused(RenewalEngineFixedStep):
                 f"Triton is required for {type(self).__name__}. Install the GPU extra "
                 "with `pip install flashspread[gpu]` on a CUDA machine."
             )
-        if csr_strategy not in ("auto", "thread", "warp"):
+        if csr_strategy not in ("auto", "thread", "degree"):
             raise ValueError(
-                f"csr_strategy must be 'auto', 'thread', or 'warp', got {csr_strategy!r}"
+                f"csr_strategy must be 'auto', 'thread', or 'degree', got {csr_strategy!r}"
             )
         if use_cuda_graph:
             if steps_per_launch <= 0:
@@ -749,11 +770,7 @@ class RenewalEngineFixedStepFused(RenewalEngineFixedStep):
 
     def _allocate(self) -> None:
         from ._fixed_step_batch import FixedStepBatch, Process
-        from .renewal_fused import _auto_csr_strategy
 
-        if self.csr_strategy == "auto":
-            by_degree = _auto_csr_strategy(self.graph.row_ptr, self.num_nodes)
-            self.csr_strategy = "thread" if by_degree == "thread" else "warp"
         process = Process(
             beta=self._beta,
             latent_law=self._latent_law,
@@ -770,6 +787,8 @@ class RenewalEngineFixedStepFused(RenewalEngineFixedStep):
         )
         self._infected_at, self._threshold = batch.infected_at, batch.threshold
         self._latent, self._infectious = batch.latent, batch.infectious
+        self._contacts, self._numbers, self._places = batch.graph, batch.numbers, batch.places
+        self.csr_strategy = "thread" if self._numbers is None else "degree"
 
     def _start_over(self) -> None:
         self._batch.draw([self._draw_key()])

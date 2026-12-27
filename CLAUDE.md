@@ -110,6 +110,9 @@ rule. The README and `results/gpu_review_check/` have the accuracy and timings b
   order of the edges. All other arithmetic is single IEEE fp32 operations. Compile these
   kernels with `enable_fp_fusion=False` and divide with `tl.math.div_rn`. For constant
   transmission the kernels must then give the bits of the PyTorch engine.
+- On graphs with hubs, the GPU engine stores nodes by falling degree (`_numbers`, `_places`).
+  Random numbers belong to a node's number, not its place, and every public result is in the
+  order of numbers. The traversal must never change a result.
 - The commit kernel finishes before the screen kernel starts, and no program reads what
   another program of the same launch writes.
 - The Triton interpreter accepts code that the compiler rejects.

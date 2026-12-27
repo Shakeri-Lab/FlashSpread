@@ -11,7 +11,7 @@ from .utils import _DeviceLike, validate_fp32_control
 
 Backend = Literal["auto", "reference", "fused"]
 Execution = Literal["auto", "eager", "cuda_graph"]
-Traversal = Literal["auto", "thread", "warp", "merge"]
+Traversal = Literal["auto", "thread", "degree", "warp", "merge"]
 Transmission = Literal["model", "constant", "age_dependent"]
 Precision = Literal["fp32", "bf16_weights", "mixed"]
 Stepping = Literal["auto", "adaptive", "fixed"]
@@ -217,6 +217,10 @@ class EngineConfig:
     for every other model. A setting that only adaptive steps have, such as
     ``epsilon``, ``tau_max``, ``precision``, or ``compact``, also selects adaptive steps.
 
+    ``traversal`` changes how a GPU works through the edges, never the result.
+    ``"degree"``, for fixed steps, orders nodes by their number of sources and gives each
+    hub a program. ``"warp"`` and ``"merge"`` are for adaptive steps.
+
     ``batch_steps`` is the number of steps in one CUDA Graph replay: by default 50,
     or 10 of the much longer fixed steps.
     """
@@ -243,7 +247,7 @@ class EngineConfig:
         choices = {
             "backend": (self.backend, {"auto", "reference", "fused"}),
             "execution": (self.execution, {"auto", "eager", "cuda_graph"}),
-            "traversal": (self.traversal, {"auto", "thread", "warp", "merge"}),
+            "traversal": (self.traversal, {"auto", "thread", "degree", "warp", "merge"}),
             "transmission": (
                 self.transmission,
                 {"model", "constant", "age_dependent"},
@@ -316,18 +320,27 @@ class EngineConfig:
             if field.name not in _FIXED_STEP_SETTINGS
             and getattr(self, field.name) != field.default
         ]
-        if self.traversal == "merge":
-            given.append("traversal='merge'")
+        if self.traversal in ("warp", "merge"):
+            given.append(f"traversal={self.traversal!r}")
         return given
 
     @property
     def _requires_fixed_steps(self) -> bool:
-        return self.stepping == "fixed" or self.time_step is not None
+        return (
+            self.stepping == "fixed"
+            or self.time_step is not None
+            or self.traversal == "degree"
+        )
 
     def _validate_stepping(self) -> None:
         """Reject options that the chosen kind of step would silently ignore."""
-        if self.stepping == "adaptive" and self.time_step is not None:
-            raise ValueError("time_step has no effect with stepping='adaptive'")
+        if self.stepping == "adaptive":
+            for name, given in (
+                ("time_step", self.time_step is not None),
+                ("traversal='degree'", self.traversal == "degree"),
+            ):
+                if given:
+                    raise ValueError(f"{name} has no effect with stepping='adaptive'")
         if self._requires_fixed_steps and self._adaptive_settings:
             raise ValueError(
                 f"fixed steps do not support {', '.join(self._adaptive_settings)}; "

@@ -18,8 +18,9 @@ trajectories.
   log-normal hazard evaluation, and compact rate-bound partials are fused; device
   reductions and a finalizer select the current step's `tau`, then a transition kernel
   samples events.
-- **Degree-aware sparse traversal.** Fused renewal execution supports thread, warp, and
-  edge-merge CSR strategies with automatic selection for uniform and hub-heavy graphs.
+- **Degree-aware sparse traversal.** On graphs with hubs, fixed-step runs store nodes in
+  order of their degree and give each hub a program of its own. Adaptive renewal execution
+  selects among thread, warp, and edge-merge CSR strategies.
 - **Memoryless propagation without stale rates.** Built-in SIS/SIR execution performs
   dense node rate and sampling work while propagating influence through the changed
   outgoing frontier.
@@ -215,7 +216,7 @@ fail before engine allocation or CUDA Graph capture.
 config = fs.EngineConfig(
     backend="auto",          # auto | reference | fused
     execution="auto",       # auto | eager | cuda_graph
-    traversal="auto",       # auto | thread | warp | merge
+    traversal="auto",       # auto | thread | degree (fixed) | warp, merge (adaptive)
     transmission="model",   # model | constant | age_dependent
     precision="fp32",       # fp32 | bf16_weights | mixed
     compact=False,
@@ -229,7 +230,8 @@ config = fs.EngineConfig(
 
 With `stepping="auto"`, the built-in SEIR model takes fixed steps unless a setting is given
 that only adaptive steps have, such as `epsilon`, `tau_max`, `precision`, `compact`, or
-`traversal="merge"`. With `stepping="fixed"` or a `time_step`, these settings are rejected.
+`traversal="merge"`. With `stepping="fixed"`, a `time_step`, or `traversal="degree"`, these
+settings are rejected.
 
 The default policy is:
 
@@ -337,6 +339,12 @@ again for the nodes this affects. The engine therefore keeps one step ahead of i
 returned results never change. On CUDA, parts 2 and 3 share a kernel on graphs of up to about
 a million nodes. Larger graphs use a separate launch that works through a list. When no
 present infection can cause another one, the remaining steps are skipped.
+
+A program works on 128 nodes until the one with the most neighbors is done, which wastes most
+of its time on graphs with hubs. If some node has more than 64 neighbors and more than four
+times the average, nodes are therefore stored in order of their degree, and each hub gets a
+program of its own. Random numbers belong to the original node numbers, and results come back
+in the original order, so nothing else changes.
 
 ### Ensemble family
 
