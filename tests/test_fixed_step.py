@@ -216,7 +216,7 @@ def test_draws_follow_the_model_at_the_start_and_during_a_run():
     # By now, nodes with a low threshold or a short holding time have moved on. A redraw
     # must not let the remaining nodes keep their high values.
     engine.simulate_until(4.0)
-    engine.seed_infection(1)
+    engine.reseed(3)
     _assert_draws_follow_the_model(engine)
 
 
@@ -364,7 +364,7 @@ def _run_to_30(engine):
     return _event_times(engine)
 
 
-def test_interventions_during_a_run_keep_the_past_and_redraw_the_future():
+def test_seeding_during_a_run_leaves_everyone_else_alone():
     engine = _started()
     engine.simulate_until(8.0)
     before = _event_times(engine)
@@ -372,9 +372,20 @@ def test_interventions_during_a_run_keep_the_past_and_redraw_the_future():
     after = _event_times(engine)
     moved = after[0] == 8.0
     assert moved.sum() == 30
-    past = (before <= 8.0) & ~moved
+    np.testing.assert_array_equal(after[:, ~moved], before[:, ~moved])
+    assert (after[1:, moved] > 8.0).all()
+
+
+def test_reseeding_during_a_run_keeps_the_past_and_redraws_the_future():
+    engine = _started()
+    engine.simulate_until(8.0)
+    before = _event_times(engine)
+    engine.reseed(1)
+    after = _event_times(engine)
+    past = before <= 8.0
     np.testing.assert_array_equal(after[past], before[past])
-    assert (after[~past & np.isfinite(after)] >= 8.0).all()
+    future = ~past & np.isfinite(before)
+    assert (after[future] > 8.0).all() and (after[future] != before[future]).all()
     # Nobody still susceptible has already received the dose that infects them.
     assert bool((_received(engine) < engine._threshold)[engine.state == 0].all())
     engine.simulate_until(40.0)

@@ -93,8 +93,12 @@ uses the same method with and without a GPU. `EngineConfig._takes_fixed_steps` h
 rule. The README and `results/gpu_review_check/` have the accuracy and timings behind it.
 `renewal_fixed_step.py` states the scheme. Keep these properties, which the tests pin:
 
-- All randomness is drawn in `_draw_future`, when a run starts or its state changes. Steps
-  and kernels are deterministic, so two time steps with one seed can be compared directly.
+- All randomness is drawn when a run starts, gets a new initial state, or is reseeded. Steps
+  are deterministic, so two time steps with one seed can be compared directly. A draw depends
+  on the seed, the episode, the node's number, and its purpose, and on nothing else.
+  `tests/test_random_streams.py` holds values that must never change after 2.0.
+- `seed_infection` takes nodes from one keyed random order (`host_rng.random_nodes`). It
+  leaves all other nodes alone, and further calls take further nodes.
 - No dose is lost between steps, so apart from rounding the set of nodes ever infected does
   not depend on the step. Compare event times node by node with an exact solution, not only
   averages.
