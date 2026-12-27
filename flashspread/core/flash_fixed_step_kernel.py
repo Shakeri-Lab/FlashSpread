@@ -1,20 +1,27 @@
-"""Triton kernels for fixed-step SEIR.
+"""Triton kernels for fixed-step SEIR, one run or many side by side.
 
-A run starts with two kernels, which do all the drawing:
+``engines/renewal_fixed_step.py`` describes the scheme. Arrays hold one entry per node and
+run, ``node * num_runs + run``. A run starts with two kernels, which do all the drawing:
 
 - ``_fixed_step_draw_kernel`` makes everyone susceptible and draws each node's threshold,
   latent period, and infectious period.
 - ``_fixed_step_seed_kernel`` moves random nodes into another compartment.
 
-One step launches two more:
+Every step launches the next two, and large problems the third:
 
-1. ``_fixed_step_dose_kernel`` writes the infectious dose each node has put out by four
-   times: the start of the step, one and two thirds of the way through, and the end.
-2. ``_fixed_step_expose_kernel`` sums those doses over the incoming edges of susceptible
-   nodes and writes the event times of the nodes whose threshold is reached.
+- ``_fixed_step_commit_kernel`` updates when each source is infectious and writes the dose it
+  has put out by the end of the step.
+- ``_fixed_step_screen_kernel`` adds up the doses along the edges of each susceptible node and
+  finds the nodes that reach their threshold. It then either solves for their infection times
+  or puts the nodes on a list.
+- ``_fixed_step_solve_kernel`` works through that list.
 
-These draw no random numbers, and no program reads what another program of the same
-launch writes, so the result does not depend on the order in which programs run.
+``_fixed_step_count_kernel`` counts the nodes past each transition at any number of times.
+
+No program reads what another program of the same launch writes, so the order in which
+programs run does not matter. These kernels must be compiled without fused multiply-add
+(``enable_fp_fusion=False``) and divide with ``div_rn``: then every operation on fp32 numbers
+gives the bits that the PyTorch engine gives.
 """
 
 try:
@@ -27,8 +34,14 @@ except Exception:  # pragma: no cover - depends on the optional GPU stack
     tl = None
     _HAS_TRITON = False
 
-from .flash_renewal_kernel import _erfcx_approx
+from .flash_renewal_kernel import _erfcx_approx, _lognormal_hazard_triton
 from .host_rng import FEISTEL_HALF_ROUNDS
+
+#: Integer steps per unit of dose, and the most that one edge can count for.
+DOSE_UNITS = 2.0**22
+MAX_DOSE = 256.0
+#: Rounds of Newton's method and bisection, more than any solution takes.
+MAX_ROUNDS = 24
 
 _E2 = 0.13533528323661269189  # exp(-2)
 
@@ -63,6 +76,11 @@ if _HAS_TRITON:
 
     # Kernels can only see global numbers that are Triton constants.
     _HALF_ROUNDS = tl.constexpr(FEISTEL_HALF_ROUNDS)
+    _DOSE_UNITS = tl.constexpr(DOSE_UNITS)
+    _DOSE_UNIT = tl.constexpr(1.0 / DOSE_UNITS)
+    _MAX_DOSE = tl.constexpr(MAX_DOSE)
+    _MAX_ROUNDS = tl.constexpr(MAX_ROUNDS)
+    _FP32_MAX = tl.constexpr(3.4028234663852886e38)
 
     # The random numbers are those of ``host_rng``: every device draws the same ones.
     @triton.jit
@@ -110,35 +128,38 @@ if _HAS_TRITON:
         latent_ptr,
         infectious_ptr,
         infected_at_ptr,
-        infectious_at_ptr,
-        recovered_at_ptr,
+        step_ptr,
+        origin_ptr,
         key_ptr,
         laws_ptr,
         ndtri_table_ptr,
-        N,
+        num_entries,
+        num_runs,
         BLOCK_SIZE: tl.constexpr,
     ):
-        """Make everyone susceptible, with new random numbers."""
-        node = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        mask = node < N
+        """Return to time zero, with everyone susceptible and new random numbers."""
+        entry = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = entry < num_entries
+        node = entry // num_runs
+        key = tl.load(key_ptr + (entry - node * num_runs), mask=mask, other=0)
         step: tl.constexpr = 0x9E3779B97F4A7C15
-        word = node.to(tl.uint64) * 0xD1B54A32D192ED03 + tl.load(key_ptr).to(tl.uint64)
+        word = node.to(tl.uint64) * 0xD1B54A32D192ED03 + key.to(tl.uint64)
 
         word += step
-        threshold = -tl.log(_uniform(word))
-        tl.store(threshold_ptr + node, threshold.to(tl.float32), mask=mask)
+        threshold = tl.ceil(-tl.log(_uniform(word)) * _DOSE_UNITS)
+        tl.store(threshold_ptr + entry, threshold.to(tl.int32), mask=mask)
         word += step
         normal = _ndtri(_uniform(word), ndtri_table_ptr)
         latent = tl.exp(tl.load(laws_ptr) - tl.load(laws_ptr + 1) * normal)
-        tl.store(latent_ptr + node, latent.to(tl.float32), mask=mask)
+        tl.store(latent_ptr + entry, latent.to(tl.float32), mask=mask)
         word += step
         normal = _ndtri(_uniform(word), ndtri_table_ptr)
         infectious = tl.exp(tl.load(laws_ptr + 2) - tl.load(laws_ptr + 3) * normal)
-        tl.store(infectious_ptr + node, infectious.to(tl.float32), mask=mask)
-
-        tl.store(infected_at_ptr + node, float("inf"), mask=mask)
-        tl.store(infectious_at_ptr + node, float("inf"), mask=mask)
-        tl.store(recovered_at_ptr + node, float("inf"), mask=mask)
+        tl.store(infectious_ptr + entry, infectious.to(tl.float32), mask=mask)
+        tl.store(infected_at_ptr + entry, float("inf"), mask=mask)
+        if tl.program_id(0) == 0:
+            tl.store(step_ptr, 0)
+            tl.store(origin_ptr, 0.0)
 
     @triton.jit
     def _random_node(position, active, key, num_nodes, low_bits, high_bits):
@@ -166,41 +187,44 @@ if _HAS_TRITON:
         do_not_specialize=("first", "count", "state", "num_nodes", "low_bits", "high_bits")
     )
     def _fixed_step_seed_kernel(
+        threshold_ptr,
         latent_ptr,
         infectious_ptr,
         infected_at_ptr,
-        infectious_at_ptr,
-        recovered_at_ptr,
         order_key_ptr,
         first,
         count,
         state,
         num_nodes,
+        num_runs,
         low_bits,
         high_bits,
         BLOCK_SIZE: tl.constexpr,
     ):
-        """Move ``count`` random nodes into ``state`` at time zero."""
+        """Move ``count`` random nodes of every run into ``state`` at time zero."""
+        run = tl.program_id(1)
         position = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = position < count
-        key = tl.load(order_key_ptr).to(tl.uint64)
+        key = tl.load(order_key_ptr + run).to(tl.uint64)
         node = _random_node(first + position, mask, key, num_nodes, low_bits, high_bits)
-        never = tl.full([BLOCK_SIZE], float("inf"), tl.float32)
-        latent = tl.load(latent_ptr + node, mask=mask, other=0.0)
-        infectious = tl.load(infectious_ptr + node, mask=mask, other=0.0)
-        onset = tl.where(state == 1, latent, 0.0)
-        recovery = tl.where(state <= 2, onset + infectious, 0.0)
-        tl.store(infected_at_ptr + node, tl.where(state > 0, 0.0, never), mask=mask)
-        tl.store(infectious_at_ptr + node, tl.where(state > 0, onset, never), mask=mask)
-        tl.store(recovered_at_ptr + node, tl.where(state > 0, recovery, never), mask=mask)
+        entry = node * num_runs + run
+        infected = tl.where(state >= 1, mask, False)
+        tl.store(infected_at_ptr + entry, 0.0, mask=infected)
+        tl.store(threshold_ptr + entry, 0, mask=infected)
+        # A node placed in I or R has spent no time in the compartments before.
+        tl.store(latent_ptr + entry, 0.0, mask=tl.where(state >= 2, mask, False))
+        tl.store(infectious_ptr + entry, 0.0, mask=tl.where(state >= 3, mask, False))
 
     @triton.jit
-    def _step_bounds(first_step_ptr, step_offset, time_step):
-        """Start and end of a step. Adjacent steps agree on the shared bound."""
-        step = tl.load(first_step_ptr) + step_offset
-        start = step.to(tl.float32) * time_step
-        stop = (step + 1).to(tl.float32) * time_step
-        return start, stop
+    def _bound(step, origin, time_step):
+        """Start of a step. Adjacent steps agree on the bound they share."""
+        return origin + step.to(tl.float32) * time_step
+
+    @triton.jit
+    def _to_units(dose):
+        """Round doses to integers."""
+        dose = tl.minimum(tl.maximum(dose, 0.0), _MAX_DOSE)
+        return tl.floor(dose * _DOSE_UNITS + 0.5).to(tl.int32)
 
     @triton.jit
     def _lognormal_cumulative_hazard(age, mu, sigma):
@@ -213,103 +237,454 @@ if _HAS_TRITON:
         early = -tl.log(0.5 * (1.0 - tl.math.erf(z)))
         return tl.where(age > 0.0, tl.where(z > 0.0, late, early), 0.0)
 
+    @triton.jit
+    def _emitted(begin, end, already, when, beta, mu, sigma, AGE_DEPENDENT: tl.constexpr):
+        """Dose put out by time ``when`` by sources with these windows."""
+        lasted = tl.minimum(end, when) - begin
+        if AGE_DEPENDENT:
+            lasted = beta * _lognormal_cumulative_hazard(lasted, mu, sigma) - already
+        return tl.maximum(lasted, 0.0)
+
     @triton.jit(do_not_specialize=("step_offset",))
-    def _fixed_step_dose_kernel(
-        infectious_at_ptr,
-        recovered_at_ptr,
+    def _fixed_step_commit_kernel(
+        infected_at_ptr,
+        latent_ptr,
+        infectious_ptr,
+        window_ptr,
         dose_ptr,
-        first_step_ptr,
+        counter_ptr,
+        step_ptr,
+        origin_ptr,
         step_offset,
         time_step,
         beta,
         mu,
         sigma,
-        N,
+        num_entries,
+        HAS_WEIGHTS: tl.constexpr,
         AGE_DEPENDENT: tl.constexpr,
+        IN_THE_END: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
-        """Dose put out by each node by the four bounds of the step, as ``[N, 4]``."""
-        node = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        mask = node < N
-        bound = tl.arange(0, 4)
-        start, stop = _step_bounds(first_step_ptr, step_offset, time_step)
-        when = tl.where(bound < 3, start + bound * (time_step / 3.0), stop)
+        """When each source is infectious, and its dose by the end of the step or in the end.
 
-        begin = tl.load(infectious_at_ptr + node, mask=mask, other=0.0)
-        end = tl.load(recovered_at_ptr + node, mask=mask, other=0.0)
-        dose = tl.minimum(end[:, None], when[None, :]) - begin[:, None]
-        dose = tl.maximum(dose, 0.0)
+        A source whose dose before the step has changed is marked: its dose is stored with
+        inverted bits as an integer, or with a minus sign as a floating-point number.
+        """
+        entry = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = entry < num_entries
+        step = tl.load(step_ptr) + step_offset
+        origin = tl.load(origin_ptr)
+        start = _bound(step, origin, time_step)
+        when = _bound(step + 1, origin, time_step)
+
+        # Only infection times of the last two steps can have changed.
+        infected_at = tl.load(infected_at_ptr + entry, mask=mask, other=float("inf"))
+        before = _bound(tl.maximum(step - 2, 0), origin, time_step)
+        recent = tl.where(step == 0, True, infected_at >= before)
+        known = mask & recent & (infected_at < float("inf"))
+        begin = infected_at + tl.load(latent_ptr + entry, mask=known, other=0.0)
+        end = begin + tl.load(infectious_ptr + entry, mask=known, other=0.0)
+        size: tl.constexpr = 3 if AGE_DEPENDENT else 2
+        window_ptr += entry * size
+        old_begin = tl.load(window_ptr, mask=mask, other=float("inf"))
+        old_end = tl.load(window_ptr + 1, mask=mask, other=float("inf"))
+        already = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
         if AGE_DEPENDENT:
-            dose = _lognormal_cumulative_hazard(dose, mu, sigma)
-        offset = node.to(tl.int64)[:, None] * 4 + bound[None, :]
-        tl.store(dose_ptr + offset, beta * dose, mask=mask[:, None])
+            age = tl.minimum(end, origin) - begin
+            already = beta * _lognormal_cumulative_hazard(age, mu, sigma)
+            already = tl.where(known, already, 0.0)
+            old = tl.load(window_ptr + 2, mask=mask, other=0.0)
+            already = tl.where(recent, already, old)
+            tl.store(window_ptr + 2, already, mask=mask & recent)
+        else:
+            begin = beta * tl.maximum(begin, origin)
+            end = beta * tl.maximum(end, origin)
+            start = beta * start
+            when = beta * when
+        begin = tl.where(recent, tl.where(known, begin, float("inf")), old_begin)
+        end = tl.where(recent, tl.where(known, end, float("inf")), old_end)
+        moved = mask & ((begin != old_begin) | (end != old_end))
+        tl.store(window_ptr, begin, mask=moved)
+        tl.store(window_ptr + 1, end, mask=moved)
 
-    @triton.jit(do_not_specialize=("step_offset",))
-    def _fixed_step_expose_kernel(
-        row_ptr_ptr,
-        col_ind_ptr,
-        weights_ptr,
+        if IN_THE_END:
+            when = tl.zeros([BLOCK_SIZE], dtype=tl.float32) + _FP32_MAX
+        dose = _emitted(begin, end, already, when, beta, mu, sigma, AGE_DEPENDENT)
+        marked = (begin != old_begin) & (tl.minimum(begin, old_begin) < start)
+        if HAS_WEIGHTS:
+            tl.store(dose_ptr + entry, tl.where(marked, -dose, dose), mask=mask)
+        else:
+            units = _to_units(dose)
+            tl.store(dose_ptr + entry, tl.where(marked, ~units, units), mask=mask)
+        if tl.program_id(0) == 0:
+            tl.store(counter_ptr, 0)
+            tl.store(counter_ptr + 1, 0)
+
+    @triton.jit
+    def _load_sources(
+        position,
+        left,
+        run,
+        num_runs,
+        source_ptr,
+        weight_ptr,
+        window_ptr,
+        HAS_WEIGHTS: tl.constexpr,
+        AGE_DEPENDENT: tl.constexpr,
+        NODES: tl.constexpr,
+        EDGES: tl.constexpr,
+        RUNS: tl.constexpr,
+    ):
+        """Weights and windows of the next sources of each node, as ``[node, edge, run]``."""
+        lane = tl.arange(0, EDGES)
+        here = lane[None, :] < left[:, None]
+        position = position[:, None] + lane[None, :]
+        source = tl.load(source_ptr + position, mask=here, other=0)
+        weight = tl.full([NODES, EDGES], 1.0, tl.float32)
+        if HAS_WEIGHTS:
+            weight = tl.load(weight_ptr + position, mask=here, other=0.0).to(tl.float32)
+        size: tl.constexpr = 3 if AGE_DEPENDENT else 2
+        window_ptr += (source[:, :, None] * num_runs + run) * size
+        here = here[:, :, None]
+        begin = tl.load(window_ptr, mask=here, other=float("inf"))
+        end = tl.load(window_ptr + 1, mask=here, other=float("inf"))
+        already = tl.zeros([NODES, EDGES, RUNS], dtype=tl.float32)
+        if AGE_DEPENDENT:
+            already = tl.load(window_ptr + 2, mask=here, other=0.0)
+        return weight[:, :, None], begin, end, already
+
+    @triton.jit
+    def _received(
+        moment,
+        weight,
+        begin,
+        end,
+        already,
+        beta,
+        mu,
+        sigma,
+        rate_scale,
+        HAS_WEIGHTS: tl.constexpr,
+        AGE_DEPENDENT: tl.constexpr,
+    ):
+        """Dose received from these sources by ``moment``, and the rate just before it."""
+        when = moment[:, None, :]
+        dose = _emitted(
+            begin, end, already, when if AGE_DEPENDENT else beta * when, beta, mu, sigma,
+            AGE_DEPENDENT,
+        )
+        scaled = when if AGE_DEPENDENT else beta * when
+        acting = (begin < scaled) & (end >= scaled)
+        if HAS_WEIGHTS or AGE_DEPENDENT:
+            rate = tl.zeros(begin.shape, dtype=tl.float32) + beta
+            if AGE_DEPENDENT:
+                rate = beta * _lognormal_hazard_triton(when - begin, mu, sigma)
+            if HAS_WEIGHTS:
+                dose = weight * dose
+                rate = weight * rate
+            share = tl.minimum(rate * rate_scale, 1.0)
+            count = tl.where(acting, tl.floor(share * 2.0**30 + 0.5).to(tl.int32), 0)
+        else:
+            count = acting.to(tl.int32)
+        received = tl.sum(_to_units(dose).to(tl.int64), axis=1)
+        return received, tl.sum(count.to(tl.int64), axis=1)
+
+    @triton.jit
+    def _solve_times(
+        first,
+        degree,
+        run,
+        unsolved,
+        threshold,
+        back,
+        stop,
+        num_runs,
+        source_ptr,
+        weight_ptr,
+        window_ptr,
+        time_step,
+        beta,
+        mu,
+        sigma,
+        rate_unit,
+        rate_scale,
+        HAS_WEIGHTS: tl.constexpr,
+        AGE_DEPENDENT: tl.constexpr,
+        NODES: tl.constexpr,
+        EDGES: tl.constexpr,
+        RUNS: tl.constexpr,
+    ):
+        """When the dose received reaches the threshold, a time after ``back`` up to ``stop``.
+
+        ``RenewalEngineFixedStep._solve`` does the same. The first ``EDGES`` sources of a
+        node stay in registers between rounds.
+        """
+        tolerance = tl.maximum(time_step * 2.0**-13, stop * 2.0**-22)
+        earliest = back + tl.maximum(time_step * 2.0**-12, back * 2.0**-22)
+        wanted = tl.max(unsolved.to(tl.int32), axis=1) > 0
+        left = tl.where(wanted, degree, 0)
+        most = tl.max(left, axis=0)
+        weight, begin, end, already = _load_sources(
+            first, left, run, num_runs, source_ptr, weight_ptr, window_ptr,
+            HAS_WEIGHTS, AGE_DEPENDENT, NODES, EDGES, RUNS,
+        )
+        moment = tl.zeros([NODES, RUNS], dtype=tl.float32) + stop
+        low = tl.zeros([NODES, RUNS], dtype=tl.float32) + back
+        high = moment
+        rounds = 0
+        busy = tl.max(wanted.to(tl.int32), axis=0)
+        while (busy > 0) & (rounds < _MAX_ROUNDS):
+            received, count = _received(
+                moment, weight, begin, end, already, beta, mu, sigma, rate_scale,
+                HAS_WEIGHTS, AGE_DEPENDENT,
+            )
+            position = first + EDGES
+            rest = left - EDGES
+            more = most - EDGES
+            while more > 0:
+                next_weight, next_begin, next_end, next_already = _load_sources(
+                    position, rest, run, num_runs, source_ptr, weight_ptr, window_ptr,
+                    HAS_WEIGHTS, AGE_DEPENDENT, NODES, EDGES, RUNS,
+                )
+                next_received, next_count = _received(
+                    moment, next_weight, next_begin, next_end, next_already, beta, mu, sigma,
+                    rate_scale, HAS_WEIGHTS, AGE_DEPENDENT,
+                )
+                received += next_received
+                count += next_count
+                position += EDGES
+                rest -= EDGES
+                more -= EDGES
+
+            gap = (threshold.to(tl.int64) - received).to(tl.float32) * _DOSE_UNIT
+            if HAS_WEIGHTS or AGE_DEPENDENT:
+                rate = rate_unit * (count.to(tl.float32) * 2.0**-30)
+            else:
+                rate = beta * count.to(tl.float32)
+            low = tl.where(gap > 0.0, moment, low)
+            high = tl.where(gap > 0.0, high, moment)
+            guess = moment + tl.math.div_rn(gap, rate)
+            close = (rate > 0.0) & (tl.abs(gap) <= tl.maximum(tolerance * rate, _DOSE_UNIT))
+            inside = (rate > 0.0) & (guess > low + tolerance) & (guess < high - tolerance)
+            guess = tl.where(
+                close,
+                tl.minimum(tl.maximum(guess, low), high),
+                tl.where(inside, guess, 0.5 * (low + high)),
+            )
+            moment = tl.where(unsolved, guess, moment)
+            unsolved = unsolved & ~close & (high - low > tolerance)
+            busy = tl.max(tl.max(unsolved.to(tl.int32), axis=1), axis=0)
+            rounds += 1
+        return tl.minimum(tl.maximum(moment, earliest), stop)
+
+    @triton.jit(do_not_specialize=("step_offset", "first_node"))
+    def _fixed_step_screen_kernel(
+        row_ptr,
+        source_ptr,
+        weight_ptr,
         dose_ptr,
+        window_ptr,
         threshold_ptr,
-        latent_ptr,
-        infectious_ptr,
         infected_at_ptr,
-        infectious_at_ptr,
-        recovered_at_ptr,
-        first_step_ptr,
+        list_ptr,
+        counter_ptr,
+        step_ptr,
+        origin_ptr,
         step_offset,
         time_step,
-        N,
+        beta,
+        mu,
+        sigma,
+        rate_unit,
+        rate_scale,
+        first_node,
+        num_nodes,
+        num_runs,
         HAS_WEIGHTS: tl.constexpr,
-        NODES_PER_BLOCK: tl.constexpr,
-        LANES_PER_NODE: tl.constexpr,
+        AGE_DEPENDENT: tl.constexpr,
+        THEN: tl.constexpr,
+        NODES: tl.constexpr,
+        EDGES: tl.constexpr,
+        RUNS: tl.constexpr,
     ):
-        """Infect the susceptible nodes whose received dose reaches their threshold."""
-        node = tl.program_id(0) * NODES_PER_BLOCK + tl.arange(0, NODES_PER_BLOCK)
-        lane = tl.arange(0, LANES_PER_NODE)
-        bound = tl.arange(0, 4)
-        mask = node < N
-        infected_at = tl.load(infected_at_ptr + node, mask=mask, other=0.0)
-        susceptible = mask & (infected_at == float("inf"))
+        """Find the nodes that reach their threshold by the end of the step.
 
-        # Sum the four doses of each in-neighbor, LANES_PER_NODE edges at a time.
-        edge = tl.load(row_ptr_ptr + node, mask=susceptible, other=0)
-        left = tl.load(row_ptr_ptr + node + 1, mask=susceptible, other=0) - edge
-        received = tl.zeros([NODES_PER_BLOCK, 4], dtype=tl.float32)
-        most_left = tl.max(left, axis=0)
-        while most_left > 0:
-            active = lane[None, :] < left[:, None]
-            position = edge[:, None] + lane[None, :]
-            source = tl.load(col_ind_ptr + position, mask=active, other=0)
+        ``THEN`` says what to do with them: "solve" for their infection times, "list" them,
+        or only "count" them. A program reads ``EDGES`` edges at a time of ``NODES`` nodes,
+        starting from ``first_node``, for ``RUNS`` runs.
+        """
+        offset = tl.program_id(0) * NODES + tl.arange(0, NODES)
+        node = first_node + offset
+        run = tl.program_id(1) * RUNS + tl.arange(0, RUNS)
+        mask = (offset < num_nodes)[:, None] & (run < num_runs)[None, :]
+        entry = node[:, None] * num_runs + run[None, :]
+        step = tl.load(step_ptr) + step_offset
+        origin = tl.load(origin_ptr)
+        back = _bound(tl.maximum(step - 1, 0), origin, time_step)
+        start = _bound(step, origin, time_step)
+        stop = _bound(step + 1, origin, time_step)
+
+        # Nodes infected in the previous step matter only if a source has changed since.
+        infected_at = tl.load(infected_at_ptr + entry, mask=mask, other=0.0)
+        susceptible = mask & (infected_at > start)
+        wanted = susceptible
+        if THEN != "count":
+            wanted = mask & (infected_at > back)
+        needed = tl.max(wanted.to(tl.int32), axis=1) > 0
+        first = tl.load(row_ptr + node, mask=needed, other=0)
+        degree = tl.load(row_ptr + node + 1, mask=needed, other=0) - first
+
+        lane = tl.arange(0, EDGES)
+        received = tl.zeros([NODES, RUNS], dtype=tl.int64)
+        marks = tl.zeros([NODES, RUNS], dtype=tl.int32)
+        position = first
+        left = degree
+        most = tl.max(left, axis=0)
+        while most > 0:
+            here = lane[None, :] < left[:, None]
+            edge = position[:, None] + lane[None, :]
+            source = tl.load(source_ptr + edge, mask=here, other=0)
             dose = tl.load(
-                dose_ptr + source.to(tl.int64)[:, :, None] * 4 + bound[None, None, :],
-                mask=active[:, :, None],
-                other=0.0,
+                dose_ptr + source[:, :, None] * num_runs + run[None, None, :],
+                mask=here[:, :, None] & wanted[:, None, :],
+                other=0,
             )
             if HAS_WEIGHTS:
-                weight = tl.load(weights_ptr + position, mask=active, other=0.0)
-                dose = dose * weight.to(tl.float32)[:, :, None]
-            received += tl.sum(dose, axis=1)
-            edge += LANES_PER_NODE
-            left -= LANES_PER_NODE
-            most_left = tl.max(left, axis=0)
+                weight = tl.load(weight_ptr + edge, mask=here, other=0.0).to(tl.float32)
+                marked = dose.to(tl.int32, bitcast=True) < 0
+                units = _to_units(weight[:, :, None] * tl.abs(dose))
+            else:
+                marked = dose < 0
+                units = dose ^ (dose >> 31)
+            received += tl.sum(units.to(tl.int64), axis=1)
+            marks += tl.sum(marked.to(tl.int32), axis=1)
+            position += EDGES
+            left -= EDGES
+            most -= EDGES
 
-        # Received doses do not decrease from one bound to the next. Interpolate between
-        # the two around the threshold; see RenewalEngineFixedStep._interpolate.
-        threshold = tl.load(threshold_ptr + node, mask=susceptible, other=float("inf"))
-        below = received < threshold[:, None]
-        passed = tl.sum(below.to(tl.int32), axis=1)
-        infected = passed < 4
-        lower = tl.max(tl.where(below, received, 0.0), axis=1)
-        upper = tl.min(tl.where(below, float("inf"), received), axis=1)
-        thirds = passed - 1 + (threshold - lower) / (upper - lower)
-        start, stop = _step_bounds(first_step_ptr, step_offset, time_step)
-        earliest = start + tl.maximum(time_step * 2.0**-12, start * 2.0**-22)
-        moment = start + (time_step / 3.0) * thirds
-        moment = tl.minimum(tl.maximum(moment, earliest), stop)
+        threshold = tl.load(threshold_ptr + entry, mask=wanted, other=0)
+        reached = received >= threshold.to(tl.int64)
+        if THEN == "count":
+            found = tl.sum(tl.sum((susceptible & reached).to(tl.int32), axis=1), axis=0)
+            if found > 0:
+                tl.atomic_add(counter_ptr, found)
+        else:
+            again = wanted & ~susceptible & (marks > 0) & (threshold > 0)
+            # What looked like an infection may no longer reach the threshold.
+            withdrawn = again & ~reached
+            tl.store(infected_at_ptr + entry, float("inf"), mask=withdrawn)
+            number = tl.sum(tl.sum(withdrawn.to(tl.int32), axis=1), axis=0)
+            if number > 0:
+                tl.atomic_add(counter_ptr + 1, number)
 
-        onset = moment + tl.load(latent_ptr + node, mask=infected, other=0.0)
-        recovery = onset + tl.load(infectious_ptr + node, mask=infected, other=0.0)
-        tl.store(infected_at_ptr + node, moment, mask=infected)
-        tl.store(infectious_at_ptr + node, onset, mask=infected)
-        tl.store(recovered_at_ptr + node, recovery, mask=infected)
+            solve = (susceptible | again) & reached
+            flag = tl.reshape(solve.to(tl.int32), [NODES * RUNS])
+            number = tl.sum(flag, axis=0)
+            if number > 0:
+                slot = tl.atomic_add(counter_ptr, number)
+                if THEN == "solve":
+                    moment = _solve_times(
+                        first, degree, run[None, None, :], solve, threshold, back, stop,
+                        num_runs, source_ptr, weight_ptr, window_ptr, time_step, beta, mu,
+                        sigma, rate_unit, rate_scale, HAS_WEIGHTS, AGE_DEPENDENT, NODES,
+                        EDGES, RUNS,
+                    )
+                    tl.store(infected_at_ptr + entry, moment, mask=solve)
+                else:
+                    slot = slot + tl.cumsum(flag, axis=0) - flag
+                    entries = tl.reshape(entry, [NODES * RUNS])
+                    tl.store(list_ptr + slot, entries, mask=flag > 0)
+
+    @triton.jit(do_not_specialize=("step_offset",))
+    def _fixed_step_solve_kernel(
+        row_ptr,
+        source_ptr,
+        weight_ptr,
+        window_ptr,
+        threshold_ptr,
+        infected_at_ptr,
+        list_ptr,
+        counter_ptr,
+        step_ptr,
+        origin_ptr,
+        step_offset,
+        time_step,
+        beta,
+        mu,
+        sigma,
+        rate_unit,
+        rate_scale,
+        num_runs,
+        HAS_WEIGHTS: tl.constexpr,
+        AGE_DEPENDENT: tl.constexpr,
+        ENTRIES: tl.constexpr,
+        EDGES: tl.constexpr,
+    ):
+        """Solve for the infection times of the listed entries.
+
+        The grid is fixed. A program takes every n-th block of the list, where n is the
+        number of programs, and stops at the end of the list.
+        """
+        listed = tl.load(counter_ptr)
+        step = tl.load(step_ptr) + step_offset
+        origin = tl.load(origin_ptr)
+        back = _bound(tl.maximum(step - 1, 0), origin, time_step)
+        stop = _bound(step + 1, origin, time_step)
+        block = tl.program_id(0)
+        while block * ENTRIES < listed:
+            place = block * ENTRIES + tl.arange(0, ENTRIES)
+            mask = place < listed
+            entry = tl.load(list_ptr + place, mask=mask, other=0)
+            node = entry // num_runs
+            run = entry - node * num_runs
+            first = tl.load(row_ptr + node, mask=mask, other=0)
+            degree = tl.load(row_ptr + node + 1, mask=mask, other=0) - first
+            threshold = tl.load(threshold_ptr + entry, mask=mask, other=0)
+            moment = _solve_times(
+                first, degree, run[:, None, None], mask[:, None], threshold[:, None], back,
+                stop, num_runs, source_ptr, weight_ptr, window_ptr, time_step, beta, mu, sigma,
+                rate_unit, rate_scale, HAS_WEIGHTS, AGE_DEPENDENT, ENTRIES, EDGES, 1,
+            )
+            tl.store(infected_at_ptr + entry, tl.reshape(moment, [ENTRIES]), mask=mask)
+            block += tl.num_programs(0)
+
+    @triton.jit(do_not_specialize=("num_times",))
+    def _fixed_step_count_kernel(
+        infected_at_ptr,
+        latent_ptr,
+        infectious_ptr,
+        times_ptr,
+        reached_ptr,
+        num_nodes,
+        num_runs,
+        num_times,
+        NODES: tl.constexpr,
+        RUNS: tl.constexpr,
+        TIMES: tl.constexpr,
+    ):
+        """Add up the nodes that have entered E, I, and R by each time: ``[run, time, 3]``."""
+        run = tl.program_id(1) * RUNS + tl.arange(0, RUNS)
+        place = tl.program_id(2) * TIMES + tl.arange(0, TIMES)
+        times = tl.load(times_ptr + place, mask=place < num_times, other=-float("inf"))
+        infected = tl.zeros([RUNS, TIMES], dtype=tl.int32)
+        infectious = tl.zeros([RUNS, TIMES], dtype=tl.int32)
+        recovered = tl.zeros([RUNS, TIMES], dtype=tl.int32)
+        block = tl.program_id(0)
+        while block * NODES < num_nodes:
+            node = block * NODES + tl.arange(0, NODES)
+            mask = (node < num_nodes)[:, None] & (run < num_runs)[None, :]
+            entry = node[:, None] * num_runs + run[None, :]
+            when = tl.load(infected_at_ptr + entry, mask=mask, other=float("inf"))
+            infected += tl.sum((when[:, :, None] <= times[None, None, :]).to(tl.int32), axis=0)
+            when = when + tl.load(latent_ptr + entry, mask=mask, other=0.0)
+            infectious += tl.sum((when[:, :, None] <= times[None, None, :]).to(tl.int32), axis=0)
+            when = when + tl.load(infectious_ptr + entry, mask=mask, other=0.0)
+            recovered += tl.sum((when[:, :, None] <= times[None, None, :]).to(tl.int32), axis=0)
+            block += tl.num_programs(0)
+
+        reached_ptr += (run[:, None] * num_times + place[None, :]) * 3
+        mask = (run < num_runs)[:, None] & (place < num_times)[None, :]
+        tl.atomic_add(reached_ptr, infected, mask=mask)
+        tl.atomic_add(reached_ptr + 1, infectious, mask=mask)
+        tl.atomic_add(reached_ptr + 2, recovered, mask=mask)

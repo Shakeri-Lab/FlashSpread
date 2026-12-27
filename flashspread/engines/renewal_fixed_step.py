@@ -1,22 +1,31 @@
-"""SEIR engines that advance in equal time steps and store event times.
+"""SEIR engines that advance in equal time steps and know when every event happens.
 
-The adaptive renewal engines ask every node in every step whether it changes state.
-These engines draw what is random about a node once: a latent period, an infectious
-period, and an Exp(1) threshold. A susceptible node is infected when the infectious
-dose it has received reaches its threshold (Sellke's construction), and from then on
-its event times are known.
+The adaptive renewal engines ask every node in every step whether it changes state. These
+engines draw what is random about a node once: a latent period, an infectious period, and
+an Exp(1) threshold. A susceptible node is infected when the infectious dose it has received
+reaches its threshold (Sellke's construction). From then on its event times are known.
 
-One step from ``t`` to ``t + h``:
+One step from ``start`` to ``stop`` has three parts:
 
-1. A source's dose so far follows from its event times: ``beta`` times its infectious
-   time, or ``beta`` times its cumulative I-to-R hazard for age-dependent transmission.
-   Sum it over incoming edges at ``t``, ``t + h/3``, ``t + 2h/3``, and ``t + h``.
-2. Infect the susceptible nodes whose sum reaches their threshold by ``t + h``, at the
-   time given by linear interpolation between the four sums.
+1. *Commit*, per node: work out from when to when the nodes infected lately are infectious,
+   and the dose that each source has put out by ``stop``.
+2. *Screen*, over the edges: add up the doses of each susceptible node's sources. If the sum
+   reaches the node's threshold, the node is infected in this step.
+3. *Solve*, for these nodes only: find the time at which the dose reaches the threshold.
 
-A node infected in one step acts as a source from the next, including the dose it has
-put out by then. No dose is lost, so apart from rounding, which nodes are ever infected
-does not depend on ``h``. Event times carry an error that falls roughly with ``h**2``.
+A node infected in this step may turn infectious before ``stop``, too late for the others to
+see it. The next step therefore looks back. It counts the dose that was missed, and solves
+again for the nodes infected in this step whose sources have changed. Only a chain of two
+such nodes within one step leaves an error in time. No dose is ever lost, so which nodes are
+infected in the end does not depend on the step.
+
+Results become final one step later. The engine keeps one step ahead of its clock, and what
+it returns never changes afterwards.
+
+**Arithmetic.** The dose along each edge is rounded to a multiple of ``2**-22``. Doses are
+then summed as integers, so the order of the edges does not matter. Everything else is made
+of single fp32 operations rounded as IEEE 754 prescribes. For constant transmission, every
+traversal, node order, and device therefore turns the same random numbers into the same bits.
 """
 
 from __future__ import annotations
@@ -32,7 +41,6 @@ from ..core.host_rng import (
     INITIAL_CONDITION_DOMAIN,
     STREAM_STRIDE,
     _splitmix_uniform_,
-    feistel_widths,
     normalize_seed,
     offset_seed,
     project_seed,
@@ -40,7 +48,7 @@ from ..core.host_rng import (
     signed_int64,
     splitmix64_word,
 )
-from ..core.reference import reference_influence_infectivity_csr
+from ..models.hazards import lognormal_hazard_stable
 from ..utils import (
     validate_compartment,
     validate_fp32_control,
@@ -50,41 +58,26 @@ from ..utils import (
 
 # Event times are fp32. After this many steps they still resolve 1/32 of a step.
 _MAX_STEPS = 1 << 18
-# Nodes per program in the kernels that draw and seed.
-_SETUP_BLOCK = 1024
+#: Integer steps per unit of dose.
+DOSE_UNITS = 2.0**22
+#: A single edge never needs to count for more: no threshold exceeds 37.
+MAX_DOSE = 256.0
+#: Rounds of Newton's method and bisection, more than any solution takes.
+MAX_ROUNDS = 24
 
 
-def default_time_step(model, graph: GraphCSR) -> float:
-    """The step taken when none is given, rounded down to a power of two.
+def default_time_step(model) -> float:
+    """The step taken when none is given: a short latent period, rounded down to a power of two.
 
-    It is the smallest of three times:
-
-    - a quarter of the median latent period;
-    - the median infectious period;
-    - the geometric mean of the median latent period and the average time between the
-      infections that one source causes while all its neighbors are susceptible. It
-      matters when transmission is much faster than the latent period.
-
-    It is never below 1/256 of the median latent period. A power of two makes every step
-    boundary exact in fp32.
+    One latent period in seven is shorter than the time chosen, the 15% quantile. Errors come
+    only from nodes that are infected and turn infectious within a step or two, so neither the
+    infectious period nor the transmission rate matters. A power of two makes the ends of all
+    steps exact in fp32.
     """
-    latent, infectious = float(model.median_ei), float(model.median_ir)
-    contacts = float(
-        graph.weights_storage.sum(dtype=torch.float64)
-        if graph.has_weights
-        else graph.num_edges
-    )
-    connected = int((graph.row_ptr[1:] > graph.row_ptr[:-1]).sum())
-    infection_rate = float(model.beta) * contacts / max(1, connected)
-    if model.transmission_mode == "age_dependent":
-        # There, beta multiplies a hazard that integrates to one over a typical period.
-        infection_rate /= infectious
-
-    step = min(latent / 4.0, infectious)
-    if infection_rate > 0.0:
-        step = min(step, math.sqrt(latent / infection_rate))
+    sigma = math.sqrt(2.0 * math.log(model.mean_ei / model.median_ei))
+    quantile = model.median_ei * math.exp(-1.0364333894937896 * sigma)
     # The margin keeps rounding from halving a step that is a power of two already.
-    return 2.0 ** math.floor(math.log2(max(step, latent / 256.0)) + 1e-6)
+    return 2.0 ** math.floor(math.log2(quantile) + 1e-6)
 
 
 def _log_normal(uniform, mu: float, sigma: float) -> torch.Tensor:
@@ -99,17 +92,22 @@ def _holding_times(uniform, age, mu: float, sigma: float) -> torch.Tensor:
     return torch.maximum(_log_normal(tail, mu, sigma), age)
 
 
+def _to_units(dose: torch.Tensor) -> torch.Tensor:
+    """Round fp32 doses to integers."""
+    return torch.floor(dose.clamp(0.0, MAX_DOSE) * DOSE_UNITS + 0.5).to(torch.int64)
+
+
 class RenewalEngineFixedStep:
     """SEIR in equal time steps, in plain PyTorch on any device.
 
-    ``infected_at``, ``infectious_at``, and ``recovered_at`` hold the time at which
-    each node enters E, I, and R. It may lie in the future, and is infinite until it is
-    known. ``state`` and ``age`` are computed from these times on access, so writing to
-    them has no effect: use :meth:`set_initial_state`.
+    ``infected_at``, ``infectious_at``, and ``recovered_at`` give the time at which each node
+    enters E, I, and R. They are infinite for nodes not infected so far, and otherwise may lie
+    in the future. All results are computed on access, so writing to them has no effect: use
+    :meth:`set_initial_state`.
 
-    Two engines with the same seed and initial condition give every node the same
-    threshold and holding times whatever their ``time_step``. Halving the step
-    therefore shows the stepping error itself, without sampling noise.
+    Two engines with the same seed and initial condition give every node the same threshold
+    and holding times whatever their ``time_step``. Halving the step therefore shows the
+    stepping error itself, without sampling noise.
 
     Args:
         graph: a :class:`GraphCSR` or an object exposing one as ``csr``.
@@ -140,8 +138,8 @@ class RenewalEngineFixedStep:
             )
         self.model = model
         model.prepare(torch.device(device))
-        self._beta = validate_fp32_control(
-            "model.beta", float(model.beta), nonnegative=True
+        self._beta = _fp32(
+            validate_fp32_control("model.beta", float(model.beta), nonnegative=True)
         )
         self._latent_law = (float(model._mu_ei), float(model._sig_ei))
         self._infectious_law = (float(model._mu_ir), float(model._sig_ir))
@@ -154,19 +152,34 @@ class RenewalEngineFixedStep:
         if self.num_nodes <= 0:
             raise ValueError(f"{type(self).__name__} requires a non-empty graph")
         if time_step is None:
-            time_step = default_time_step(model, self.graph)
+            time_step = default_time_step(model)
         self._time_step = validate_fp32_control("time_step", time_step, positive=True)
-
-        def per_node() -> torch.Tensor:
-            return torch.empty(self.num_nodes, device=self.device, dtype=torch.float32)
-
-        self.infected_at, self.infectious_at, self.recovered_at = (
-            per_node() for _ in range(3)
-        )
-        self._threshold, self._latent, self._infectious = (per_node() for _ in range(3))
-
+        self._length = _fp32(self._time_step)
+        self._rate_unit = self._largest_rate()
         self._seed = normalize_seed(seed)
+        self._allocate()
         self.reset()
+
+    def _allocate(self) -> None:
+        """Make room for what is stored about each node."""
+
+        def per_node(dtype=torch.float32) -> torch.Tensor:
+            return torch.empty(self.num_nodes, device=self.device, dtype=dtype)
+
+        self._infected_at, self._latent, self._infectious = (per_node() for _ in range(3))
+        # In units of dose. Zero marks nodes whose infection must not be solved again.
+        self._threshold = per_node(dtype=torch.int32)
+
+    def _largest_rate(self) -> float:
+        """A power of two that no single edge's transmission rate exceeds."""
+        rate = self._beta
+        if self.graph.has_weights and self.graph.num_edges:
+            rate *= float(self.graph.weights_storage.max())
+        if self._age_dependent:
+            mu, sigma = self._infectious_law
+            ages = torch.exp(mu + sigma * torch.linspace(-8.0, 8.0, 4001, dtype=torch.float64))
+            rate *= 1.01 * float(lognormal_hazard_stable(ages, mu, sigma).max())
+        return 2.0 ** math.ceil(math.log2(rate)) if rate > 0.0 else 1.0
 
     # ---- clock and randomness ----------------------------------------------
     @property
@@ -177,11 +190,11 @@ class RenewalEngineFixedStep:
     @property
     def current_time(self) -> float:
         """Simulated time reached so far."""
-        return self.total_steps * self._time_step
+        return self._now
 
     def _clock(self) -> float:
-        """Current time in fp32, computed as the kernels compute it."""
-        return float(np.float32(self.total_steps) * np.float32(self._time_step))
+        """Current time in fp32, to compare with event times."""
+        return _fp32(self._now)
 
     @property
     def seed(self) -> int:
@@ -197,26 +210,32 @@ class RenewalEngineFixedStep:
         self._use_streams(
             offset_seed(self._seed, 0 if episode is None else episode, name="episode")
         )
+        self._now = 0.0
+        self._num_redraws = 0
+        #: Internal steps taken so far, including the one ahead of the clock.
         self.total_steps = 0
         self._start_over()
+        self._restart()
 
     def reseed(self, seed: int) -> None:
         """Redraw everything that has not happened yet from the streams of ``seed``."""
         self._seed = normalize_seed(seed)
         self._use_streams(self._seed)
+        self._interrupt()
         self._draw_future()
+        self._restart()
 
     def _use_streams(self, seed: int) -> None:
         self._stream_seed = seed
         self._num_seeded = 0
 
     def _draw_key(self) -> int:
-        """Key of the holding times and thresholds, as a signed 64-bit word.
+        """Key of the thresholds and holding times, as a signed 64-bit word.
 
-        The step index keeps a redraw during a run apart from the draws at time zero.
+        Draws made during a run have keys of their own, even if the seed is the same.
         """
         seed = offset_seed(
-            project_seed(self._stream_seed, FIXED_STEP_DOMAIN), self.total_steps
+            project_seed(self._stream_seed, FIXED_STEP_DOMAIN), self._num_redraws
         )
         return signed_int64(splitmix64_word(seed))
 
@@ -233,48 +252,46 @@ class RenewalEngineFixedStep:
             for _ in range(3)
         ]
 
+    @staticmethod
+    def _thresholds(uniform: torch.Tensor) -> torch.Tensor:
+        """Exp(1) thresholds in units of dose."""
+        return torch.ceil(-torch.log(uniform) * DOSE_UNITS).to(torch.int32)
+
     def _start_over(self) -> None:
         """Make everyone susceptible, with new random numbers."""
-        for times in (self.infected_at, self.infectious_at, self.recovered_at):
-            times.fill_(math.inf)
+        self._infected_at.fill_(math.inf)
         threshold, latent, infectious = self._uniform_draws()
-        self._threshold.copy_(-torch.log(threshold))
+        self._threshold.copy_(self._thresholds(threshold))
         self._latent.copy_(_log_normal(latent, *self._latent_law))
         self._infectious.copy_(_log_normal(infectious, *self._infectious_law))
 
     def _draw_future(self) -> None:
         """Draw whatever is still open for each node, given its past.
 
-        A holding time under way is drawn given how long it has lasted. Thresholds have
-        no memory, so a susceptible node gets a fresh one on top of the dose received.
+        A holding time under way is drawn given how long it has lasted, and one that is over
+        stays. Thresholds have no memory, so a susceptible node gets a fresh one.
         """
         now = self._clock()
         after = float(np.nextafter(np.float32(now), np.float32(np.inf)))
-        exposed = (self.infected_at <= now) & (self.infectious_at > now)
-        infectious = (self.infectious_at <= now) & (self.recovered_at > now)
 
-        def lasted(pending: torch.Tensor, since: torch.Tensor) -> torch.Tensor:
-            return torch.where(pending, now - since, 0.0).to(torch.float64)
+        def redraw(lasts, since, uniform, law) -> torch.Tensor:
+            over = since + lasts <= now
+            underway = (since <= now) & ~over
+            since = since.double()
+            fresh = _holding_times(uniform, torch.where(underway, now - since, 0.0), *law)
+            # In fp32 too, what is still open ends after the present.
+            shortest = torch.nextafter((after - since).float(), torch.full_like(lasts, math.inf))
+            fresh = torch.where(underway, torch.maximum(fresh.float(), shortest), fresh.float())
+            return torch.where(over, lasts, fresh)
 
-        thresholds, latents, periods = self._uniform_draws()
-        self._threshold.copy_(-torch.log(thresholds))
-        self._latent.copy_(
-            _holding_times(latents, lasted(exposed, self.infected_at), *self._latent_law)
-        )
+        threshold, latent, infectious = self._uniform_draws()
+        infectious_at = self._infected_at + self._latent
         self._infectious.copy_(
-            _holding_times(
-                periods, lasted(infectious, self.infectious_at), *self._infectious_law
-            )
+            redraw(self._infectious, infectious_at, infectious, self._infectious_law)
         )
-        onset = (self.infected_at + self._latent).clamp_min(after)
-        self.infectious_at.copy_(torch.where(exposed, onset, self.infectious_at))
-        recovery = (self.infectious_at + self._infectious).clamp_min(after)
-        self.recovered_at.copy_(
-            torch.where(exposed | infectious, recovery, self.recovered_at)
-        )
-        dose = self._dose(now)
-        if bool(dose.any()):
-            self._threshold.add_(reference_influence_infectivity_csr(self.graph, dose))
+        self._latent.copy_(redraw(self._latent, self._infected_at, latent, self._latent_law))
+        self._threshold.copy_(self._thresholds(threshold))
+        self._threshold.masked_fill_(torch.isfinite(self._infected_at), 0)
 
     # ---- initial conditions ------------------------------------------------
     def seed_infection(self, num_infected: int, state: int | None = None) -> None:
@@ -290,8 +307,12 @@ class RenewalEngineFixedStep:
                 f"cannot seed {count} more nodes: {self._num_seeded} of {self.num_nodes} "
                 "have been seeded already"
             )
+        if self._now > 0.0:
+            self._interrupt()
+            self._keep_remaining_thresholds()
         self._seed_nodes(self._num_seeded, count, state)
         self._num_seeded += count
+        self._restart()
 
     def _seed_nodes(self, first: int, count: int, state: int) -> None:
         """Move ``count`` nodes into ``state``, from entry ``first`` of the random order."""
@@ -302,17 +323,19 @@ class RenewalEngineFixedStep:
             count,
             device=self.device,
         )
-        if self.total_steps:  # These nodes may have used their holding times already.
-            _, latent, infectious = self._uniform_draws(nodes)
+        if self._now > 0.0:  # These nodes may have used their random numbers already.
+            threshold, latent, infectious = self._uniform_draws(nodes)
+            self._threshold[nodes] = self._thresholds(threshold)
             self._latent[nodes] = _log_normal(latent, *self._latent_law).float()
             self._infectious[nodes] = _log_normal(infectious, *self._infectious_law).float()
-        now = torch.full((count,), self._clock(), device=self.device)
-        never = torch.full_like(now, math.inf)
-        onset = now + self._latent[nodes] if state == 1 else now
-        recovery = onset + self._infectious[nodes] if state <= 2 else now
-        self.infected_at[nodes] = now if state else never
-        self.infectious_at[nodes] = onset if state else never
-        self.recovered_at[nodes] = recovery if state else never
+        self._infected_at[nodes] = self._clock() if state else math.inf
+        if state:
+            self._threshold[nodes] = 0
+        # A node placed in I or R has spent no time in the compartments before.
+        if state >= 2:
+            self._latent[nodes] = 0.0
+        if state >= 3:
+            self._infectious[nodes] = 0.0
 
     def set_initial_state(self, initial_state, initial_age=None) -> None:
         """Set every node's compartment and, optionally, the time spent in it so far.
@@ -327,147 +350,312 @@ class RenewalEngineFixedStep:
             initial_age=initial_age,
         )
         entered = self._clock() - (torch.zeros_like(self._latent) if age is None else age)
-        self.infected_at.copy_(torch.where(state >= 1, entered, math.inf))
-        self.infectious_at.copy_(torch.where(state >= 2, entered, math.inf))
-        self.recovered_at.copy_(torch.where(state >= 3, entered, math.inf))
+        self._interrupt()
+        self._infected_at.copy_(torch.where(state >= 1, entered, math.inf))
+        # Until they are drawn, mark which holding times are over and which are not.
+        self._latent.copy_(torch.where(state >= 2, 0.0, math.inf))
+        self._infectious.copy_(torch.where(state >= 3, 0.0, math.inf))
         self._draw_future()
+        self._restart()
+
+    def _interrupt(self) -> None:
+        """Before a change during a run: withdraw the infections that lie ahead of the clock."""
+        if self._now > 0.0:
+            self._infected_at.masked_fill_(self._infected_at > self._clock(), math.inf)
+            self._num_redraws += 1
+
+    def _keep_remaining_thresholds(self) -> None:
+        """Count doses from now on: subtract what each node has received so far."""
+        self._window = self._windows()
+        remaining = (self._threshold - self._received_by(self._clock())).clamp_min(1)
+        self._threshold.copy_(remaining.masked_fill(torch.isfinite(self._infected_at), 0))
+
+    def _restart(self) -> None:
+        """Begin stepping at the current time. Whatever has happened by now is fixed."""
+        self._origin = self._clock()
+        self._steps_from_origin = 0
+        self._prepare_steps()
+
+    def _prepare_steps(self) -> None:
+        self._window = self._windows()
+        # Nodes whose infection time the last step has set, moved, or withdrawn.
+        self._moved = torch.empty(0, dtype=torch.int64, device=self.device)
+        self._over = False
 
     # ---- stepping ----------------------------------------------------------
     def step(self) -> tuple[float, torch.Tensor]:
         """Advance ``steps_per_launch`` steps. Returns the elapsed time and the state."""
-        self._advance(self.steps_per_launch)
-        return self.steps_per_launch * self._time_step, self.state
+        elapsed = self.steps_per_launch * self._time_step
+        self.simulate_until(self._now + elapsed)
+        return elapsed, self.state
 
     def simulate_until(self, target_time: float) -> None:
-        """Advance to the first step boundary at or beyond ``target_time``."""
-        remaining = (target_time - self.current_time) / self._time_step
-        # The margin keeps rounding from adding a step to an exact number of steps.
-        self._advance(max(0, math.ceil(remaining - 1e-9)))
-
-    def _advance(self, steps: int) -> None:
+        """Advance to ``target_time``. An earlier time changes nothing."""
+        target_time = float(target_time)
+        if not target_time > self._now:
+            return
         self.graph._assert_unchanged(self._graph_signature, owner=type(self).__name__)
-        if self.total_steps + steps > _MAX_STEPS:
+        if target_time / self._time_step > _MAX_STEPS:
             raise OverflowError(
                 f"fixed stepping stops at {_MAX_STEPS} steps, where fp32 event times "
                 "become too coarse; use a longer time_step"
             )
-        self._launch(steps)
-        self.total_steps += steps
+        steps = max(1, math.ceil((target_time - self._origin) / self._time_step - 1e-6))
+        while self._bound(steps) < _fp32(target_time):
+            steps += 1
+        steps += 1  # One step ahead, so that everything up to target_time is final.
+        if steps > self._steps_from_origin:
+            self._launch(self._steps_from_origin, steps)
+            self.total_steps += steps - self._steps_from_origin
+            self._steps_from_origin = steps
+        self._now = target_time
 
-    def _launch(self, steps: int) -> None:
-        """Run ``steps`` internal steps from the current time."""
-        for step in range(self.total_steps, self.total_steps + steps):
-            self._infect(step)
+    def _bound(self, step: int) -> float:
+        """Start of internal step ``step``, computed as the kernels compute it."""
+        return float(np.float32(self._origin) + np.float32(step) * np.float32(self._length))
 
-    def _infect(self, step: int) -> None:
-        """Find who is infected during internal step ``step``, and when."""
-        length = np.float32(self._time_step)
-        start, stop = np.float32(step) * length, np.float32(step + 1) * length
-        third = length / np.float32(3)
-        bounds = [float(start + piece * third) for piece in range(3)] + [float(stop)]
+    def _launch(self, first: int, last: int) -> None:
+        """Compute the internal steps from ``first`` up to but not including ``last``."""
+        for step in range(first, last):
+            if not self._over:
+                self._compute_step(step)
+                self._over = not self._moved.numel() and not self._can_go_on()
 
-        received = reference_influence_infectivity_csr(self.graph, self._dose(bounds[3]))
-        reached = torch.isinf(self.infected_at) & (received >= self._threshold)
-        nodes = reached.nonzero().squeeze(1)
-        if nodes.numel() == 0:
-            return
-        thirds = self._interpolate(
-            self._threshold[nodes], self._received_by(nodes, bounds)
-        )
-        # Strictly after the start, so that a count taken there stays valid.
-        earliest = start + max(length * np.float32(2**-12), start * np.float32(2**-22))
-        moment = (bounds[0] + float(third) * thirds).clamp(float(earliest), bounds[3])
+    def _can_go_on(self) -> bool:
+        """Whether the present infections, left to run their course, would cause another one."""
+        nodes = torch.nonzero(torch.isinf(self._infected_at)).squeeze(1)
+        return bool((self._received_by(None, nodes) >= self._threshold[nodes]).any())
 
-        self.infected_at[nodes] = moment
-        self.infectious_at[nodes] = moment + self._latent[nodes]
-        self.recovered_at[nodes] = self.infectious_at[nodes] + self._infectious[nodes]
+    def _compute_step(self, step: int) -> None:
+        start, stop = self._bound(step), self._bound(step + 1)
+        back = self._bound(max(step - 1, 0))
 
-    @staticmethod
-    def _interpolate(threshold: torch.Tensor, received: torch.Tensor) -> torch.Tensor:
-        """When the dose reaches ``threshold``, in thirds of a step after its start.
+        # Commit. The dose by the start of the step has changed for nodes that moved into or
+        # out of the previous step. Their neighbors may have been infected at another time.
+        moved, window = self._moved, self._windows(self._moved)
+        begin, before = window[:, 0], self._window[self._moved, 0]
+        changed = (begin != before) & (torch.minimum(begin, before) < self._scale_time(start))
+        self._window[moved] = window
 
-        ``received`` holds the dose at the four bounds of the step. A result of zero or
-        less means that the threshold had been reached by the start: the dose came from
-        a node both infected and already infectious within the previous step.
+        # Screen.
+        nodes = torch.nonzero(self._infected_at > start).squeeze(1)
+        nodes = nodes[self._received_by(stop, nodes) >= self._threshold[nodes]]
+        again = moved[(self._infected_at[moved] > back) & (self._infected_at[moved] <= start)]
+        again = again[self._have_source_in(moved[changed], again)]
+        reached = self._received_by(stop, again) >= self._threshold[again]
+        # What looked like an infection may no longer reach the threshold.
+        self._infected_at[again[~reached]] = math.inf
+
+        # Solve.
+        nodes = torch.cat((nodes, again[reached]))
+        self._infected_at[nodes] = self._solve(nodes, back, stop)
+        self._moved = torch.cat((nodes, again[~reached]))
+
+    def _solve(self, nodes: torch.Tensor, back: float, stop: float) -> torch.Tensor:
+        """When each of ``nodes`` reaches its threshold, a time after ``back`` up to ``stop``.
+
+        Newton's method, starting from ``stop``. Every guess shrinks the bracket around the
+        solution, and a guess outside of it is replaced by its middle.
         """
-        below = received < threshold[:, None]
-        lower = torch.where(below, received, 0.0).amax(1)
-        upper = torch.where(below, math.inf, received).amin(1)
-        return below.sum(1) - 1 + (threshold - lower) / (upper - lower)
+        length = self._length
+        tolerance = max(length * 2.0**-13, stop * 2.0**-22)
+        # Strictly after ``back``, so that counts taken there stay valid.
+        earliest = _fp32(back + max(length * 2.0**-12, back * 2.0**-22))
+        solution = torch.full((nodes.numel(),), stop, device=self.device)
+        rows = torch.arange(nodes.numel(), device=self.device)
+        unsolved = torch.ones_like(rows, dtype=torch.bool)
+        threshold, moment = self._threshold[nodes], solution.clone()
+        low, high = torch.full_like(moment, back), moment.clone()
+        sources = self._sources(nodes)
+        for _ in range(MAX_ROUNDS):
+            received, rate = self._receive(sources, moment)
+            gap = (threshold - received).to(torch.float32) / DOSE_UNITS
+            low = torch.where(gap > 0, moment, low)
+            high = torch.where(gap > 0, high, moment)
+            guess = moment + gap / rate
+            close = (rate > 0) & (gap.abs() <= (tolerance * rate).clamp_min(1 / DOSE_UNITS))
+            inside = (rate > 0) & (guess > low + tolerance) & (guess < high - tolerance)
+            guess = torch.where(
+                close,
+                torch.minimum(torch.maximum(guess, low), high),
+                torch.where(inside, guess, 0.5 * (low + high)),
+            )
+            moment = torch.where(unsolved, guess, moment)
+            solution[rows] = moment
+            unsolved &= ~close & (high - low > tolerance)
+            remaining = torch.nonzero(unsolved).squeeze(1)
+            if not remaining.numel():
+                break
+            if 2 * remaining.numel() < rows.numel():  # Drop the solved nodes and their edges.
+                rows, unsolved, threshold, moment, low, high = (
+                    values[remaining] for values in (rows, unsolved, threshold, moment, low, high)
+                )
+                sources = self._sources(nodes[rows])
+        return solution.clamp(earliest, stop)
 
-    def _dose(self, when: float, nodes: torch.Tensor | None = None) -> torch.Tensor:
-        """Dose put out by ``when`` by each node, or by each of ``nodes``."""
-        begin, end = self.infectious_at, self.recovered_at
-        if nodes is not None:
-            begin, end = begin[nodes], end[nodes]
-        dose = (end.clamp(max=when) - begin).clamp_(min=0.0)
+    # ---- transmission ------------------------------------------------------
+    def _windows(self, nodes: torch.Tensor | None = None) -> torch.Tensor:
+        """When each source starts and stops being infectious, as ``_emitted`` needs it.
+
+        Only what happens after the last restart counts. For constant transmission the two
+        numbers are times multiplied by ``beta``. For age-dependent transmission they are
+        times, and a third number holds the dose put out before the restart.
+        """
+        chosen = slice(None) if nodes is None else nodes
+        begin = self._infected_at[chosen] + self._latent[chosen]
+        end = begin + self._infectious[chosen]
         if self._age_dependent:
-            mu, sigma = self._infectious_law
-            dose = -torch.special.log_ndtr((mu - torch.log(dose)) / sigma)
-        return dose.mul_(self._beta)
+            already = self._hazard_dose(end.clamp(max=self._origin) - begin)
+            return torch.stack((begin, end, already), dim=1)
+        window = torch.stack((begin, end), dim=1).clamp_min_(self._origin)
+        return torch.where(torch.isfinite(window), self._beta * window, window)
 
-    def _received_by(self, nodes: torch.Tensor, times: list[float]) -> torch.Tensor:
-        """Dose received by each of ``nodes`` by each of ``times``."""
+    def _scale_time(self, when):
+        """``when`` in the units of :meth:`_windows`."""
+        if self._age_dependent:
+            return when
+        return self._beta * when if isinstance(when, torch.Tensor) else _fp32(self._beta * when)
+
+    def _hazard_dose(self, age: torch.Tensor) -> torch.Tensor:
+        """``beta`` times the cumulative I-to-R hazard at ``age``."""
+        mu, sigma = self._infectious_law
+        age = age.nan_to_num(nan=0.0).clamp_min(0.0)
+        return self._beta * -torch.special.log_ndtr((mu - torch.log(age)) / sigma)
+
+    def _emitted(self, window: torch.Tensor, when) -> torch.Tensor:
+        """Dose put out by time ``when`` by the sources with these windows, or in the end."""
+        begin, until = window[:, 0], window[:, 1]
+        if isinstance(when, torch.Tensor):
+            until = torch.minimum(until, self._scale_time(when))
+        else:  # The largest finite number, not infinity: susceptible nodes put out nothing.
+            limit = torch.finfo(torch.float32).max if when is None else self._scale_time(when)
+            until = until.clamp(max=limit)
+        if self._age_dependent:
+            return (self._hazard_dose(until - begin) - window[:, 2]).clamp_min_(0.0)
+        return (until - begin).clamp_min_(0.0)
+
+    def _received_by(self, when: float | None, nodes: torch.Tensor | None = None):
+        """Dose received by time ``when``, or in the end, by all nodes or by ``nodes``.
+
+        In integer units.
+        """
+        dose = self._emitted(self._window, when)
+        weights = self.graph.weights_storage if self.graph.has_weights else None
+        if weights is None:
+            dose = _to_units(dose)
+        if nodes is not None and 4 * nodes.numel() < self.num_nodes:
+            row, edges = self._incoming(nodes)
+            units = dose[self.graph.col_ind[edges]]
+            if weights is not None:
+                units = _to_units(weights[edges] * units)
+            return units.new_zeros(nodes.numel()).index_add_(0, row, units)
+        # Sums of integers stay exact in fp64, for which PyTorch has a fast reduction.
+        if weights is None:
+            units = dose.to(torch.float64).index_select(0, self.graph.col_ind)
+        else:
+            units = _to_units(weights * dose.index_select(0, self.graph.col_ind))
+        received = _sum_per_row(self.graph, units.to(torch.float64)).to(torch.int64)
+        return received if nodes is None else received[nodes]
+
+    def _incoming(self, nodes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Positions of the edges into ``nodes``, and for each edge the index of its node."""
         first = self.graph.row_ptr[nodes].to(torch.int64)
         degree = self.graph.row_ptr[nodes + 1] - first
         row = torch.repeat_interleave(torch.arange(nodes.numel(), device=self.device), degree)
-        before = torch.cumsum(degree, 0) - degree
-        edges = (first - before)[row] + torch.arange(row.numel(), device=self.device)
-        sources = self.graph.col_ind[edges].to(torch.int64)
-        dose = torch.stack([self._dose(when, sources) for when in times], dim=1)
-        if self.graph.has_weights:
-            dose *= self.graph.weights_storage[edges, None]
-        return dose.new_zeros(nodes.numel(), len(times)).index_add_(0, row, dose)
+        shift = first - torch.cumsum(degree, 0) + degree
+        return row, shift[row] + torch.arange(row.numel(), device=self.device)
+
+    def _have_source_in(self, sources: torch.Tensor, nodes: torch.Tensor) -> torch.Tensor:
+        """Whether each of ``nodes`` has at least one of its sources in ``sources``."""
+        marked = torch.zeros(self.num_nodes, dtype=torch.int32, device=self.device)
+        marked[sources] = 1
+        row, edges = self._incoming(nodes)
+        found = marked.new_zeros(nodes.numel())
+        return found.index_add_(0, row, marked[self.graph.col_ind[edges]]) > 0
+
+    def _sources(self, nodes: torch.Tensor):
+        """What :meth:`_receive` needs to know about the edges into ``nodes``."""
+        row, edges = self._incoming(nodes)
+        weight = self.graph.weights_storage[edges] if self.graph.has_weights else None
+        return nodes.numel(), row, self._window[self.graph.col_ind[edges]], weight
+
+    def _receive(self, sources, when: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Dose in integer units received by each node by its own time, and its rate."""
+        count, row, window, weight = sources
+        when = when[row]
+
+        def total(units: torch.Tensor) -> torch.Tensor:
+            return units.new_zeros(count).index_add_(0, row, units)
+
+        dose = self._emitted(window, when)
+        received = total(_to_units(dose if weight is None else weight * dose))
+        scaled = self._scale_time(when)
+        acting = (window[:, 0] < scaled) & (window[:, 1] >= scaled)
+        if weight is None and not self._age_dependent:
+            return received, self._beta * total(acting.to(torch.int32)).to(torch.float32)
+        rate = torch.full_like(when, self._beta)
+        if self._age_dependent:
+            age = (when - window[:, 0]).clamp_min(1e-10)
+            rate *= lognormal_hazard_stable(age, *self._infectious_law)
+        # Rates only guide the solution. As integers, they add up the same in any order.
+        share = (rate if weight is None else weight * rate) * (1.0 / self._rate_unit)
+        units = torch.floor(share.clamp(max=1.0) * 2.0**30 + 0.5).to(torch.int64)
+        total_units = total(torch.where(acting, units, 0)).to(torch.float32)
+        return received, self._rate_unit * (total_units * 2.0**-30)
 
     # ---- observables -------------------------------------------------------
+    @property
+    def infected_at(self) -> torch.Tensor:
+        """When each node was infected; infinite for the others."""
+        return self._event_times()[0]
+
+    @property
+    def infectious_at(self) -> torch.Tensor:
+        """When each infected node becomes infectious, possibly in the future."""
+        return self._event_times()[1]
+
+    @property
+    def recovered_at(self) -> torch.Tensor:
+        """When each infected node recovers, possibly in the future."""
+        return self._event_times()[2]
+
+    def _event_times(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Entry times into E, I, and R. Infections ahead of the clock are left out."""
+        infected_at = self._infected_at.masked_fill(
+            self._infected_at > self._clock(), math.inf
+        )
+        infectious_at = infected_at + self._latent
+        return infected_at, infectious_at, infectious_at + self._infectious
+
     @property
     def state(self) -> torch.Tensor:
         """Current compartment of every node, computed from the event times."""
         now = self._clock()
-        return (
-            (self.infected_at <= now).to(torch.int32)
-            + (self.infectious_at <= now)
-            + (self.recovered_at <= now)
-        )
+        return sum((times <= now).to(torch.int32) for times in self._event_times())
 
     @property
     def age(self) -> torch.Tensor:
         """Time spent in the current compartment; since time zero for susceptibles."""
         now = self._clock()
-        entered = torch.zeros_like(self.infected_at)
-        for times in (self.infected_at, self.infectious_at, self.recovered_at):
+        entered = torch.zeros_like(self._infected_at)
+        for times in self._event_times():
             entered = torch.where(times <= now, times, entered)
         return now - entered
 
     def count_by_state(self) -> torch.Tensor:
         """Current number of nodes in S, E, I, and R."""
-        now = self._clock()
-        reached = [
-            (times <= now).sum()
-            for times in (self.infected_at, self.infectious_at, self.recovered_at)
-        ]
-        return self._compartments(torch.stack(reached)[None])[0]
+        return self.counts_at([self._now])[0]
 
     def counts_at(self, times) -> torch.Tensor:
         """Numbers in S, E, I, and R at each of ``times``, one row per time.
 
         Event times are kept, so ``times`` may lie anywhere between zero and
-        ``current_time``, in any order, and need not fall on step boundaries.
+        ``current_time``, in any order. The result is on the host.
         """
-        times = torch.as_tensor(times, dtype=torch.float64, device=self.device).reshape(-1)
-        if not bool(((times >= 0.0) & (times <= self.current_time)).all()):
-            raise ValueError(f"times must be between 0 and {self.current_time}")
-        grid, order = torch.sort(times.to(torch.float32).clamp_(max=self._clock()))
-        reached = []
-        for events in (self.infected_at, self.infectious_at, self.recovered_at):
-            first = torch.bucketize(events, grid)
-            count = torch.bincount(first, minlength=grid.numel() + 1)
-            reached.append(count.cumsum(0)[:-1])
-        rows = self._compartments(torch.stack(reached, dim=1))
-        return torch.empty_like(rows).index_copy_(0, order, rows)
-
-    def _compartments(self, reached: torch.Tensor) -> torch.Tensor:
-        """Turn counts of nodes past each transition into counts per compartment."""
+        times = torch.as_tensor(times, dtype=torch.float64, device="cpu").reshape(-1)
+        if not bool(((times >= 0.0) & (times <= self._now)).all()):
+            raise ValueError(f"times must be between 0 and {self._now}")
+        reached = self._reached(times.to(torch.float32)).cpu().to(torch.int64)
         infected, infectious, recovered = reached.unbind(1)
         return torch.stack(
             (
@@ -479,13 +667,45 @@ class RenewalEngineFixedStep:
             dim=1,
         )
 
+    def _reached(self, times: torch.Tensor) -> torch.Tensor:
+        """Number of nodes that have entered E, I, and R by each of ``times``."""
+        grid, order = torch.sort(times.to(self.device))
+        infectious_at = self._infected_at + self._latent
+        reached = []
+        for events in (self._infected_at, infectious_at, infectious_at + self._infectious):
+            count = torch.bincount(torch.bucketize(events, grid), minlength=grid.numel() + 1)
+            reached.append(count.cumsum(0)[:-1])
+        rows = torch.stack(reached, dim=1)
+        return torch.empty_like(rows).index_copy_(0, order, rows)
+
     def count_infected(self) -> int:
         """Current number of infectious nodes."""
         return int(self.count_by_state()[self.model.infected])
 
+    def infection_time_errors(self) -> torch.Tensor:
+        """How far off each infection time is, estimated without another simulation.
+
+        Every infection time follows from the event times of the node's sources. This method
+        evaluates that equation once more, now that all of them are known, and returns the
+        shift that would satisfy it, or two steps if that is less. A run in which nothing
+        moves is the exact solution for its random numbers. Nodes that were not infected
+        since the last change made from outside get zero.
+        """
+        window = self._window
+        self._window = self._windows()
+        errors = torch.zeros_like(self._infected_at)
+        ours = (self._threshold > 0) & (self._infected_at <= self._clock())
+        # A limited number of nodes at a time, because their edges take much more room.
+        for nodes in torch.nonzero(ours).squeeze(1).split(1 << 21):
+            received, rate = self._receive(self._sources(nodes), self._infected_at[nodes])
+            gap = (self._threshold[nodes] - received).to(torch.float32) / DOSE_UNITS
+            errors[nodes] = gap.abs() / rate.clamp_min(torch.finfo(torch.float32).tiny)
+        self._window = window
+        return errors.clamp_(max=2.0 * self._length)
+
 
 class RenewalEngineFixedStepFused(RenewalEngineFixedStep):
-    """:class:`RenewalEngineFixedStep` on CUDA, with two Triton kernels per step.
+    """:class:`RenewalEngineFixedStep` on CUDA, with two or three Triton kernels per step.
 
     Args:
         csr_strategy: ``"thread"`` reads one edge per node at a time, ``"warp"`` 32.
@@ -496,8 +716,6 @@ class RenewalEngineFixedStepFused(RenewalEngineFixedStep):
 
     See :class:`RenewalEngineFixedStep` for the other arguments.
     """
-
-    _draw_inputs = None
 
     def __init__(
         self,
@@ -511,7 +729,6 @@ class RenewalEngineFixedStepFused(RenewalEngineFixedStep):
         steps_per_launch: int = 10,
     ):
         from ..core import flash_fixed_step_kernel as kernels
-        from .renewal_fused import _auto_csr_strategy
 
         if not kernels._HAS_TRITON:
             raise RuntimeError(
@@ -522,123 +739,67 @@ class RenewalEngineFixedStepFused(RenewalEngineFixedStep):
             raise ValueError(
                 f"csr_strategy must be 'auto', 'thread', or 'warp', got {csr_strategy!r}"
             )
-        if use_cuda_graph and steps_per_launch <= 0:
-            raise ValueError("steps_per_launch must be positive")
-        self._kernels = kernels
+        if use_cuda_graph:
+            if steps_per_launch <= 0:
+                raise ValueError("steps_per_launch must be positive")
+            self.steps_per_launch = steps_per_launch
+        self.csr_strategy = csr_strategy
+        self._use_cuda_graph = use_cuda_graph
         super().__init__(graph, model, device=device, time_step=time_step, seed=seed)
 
-        if csr_strategy == "auto":
+    def _allocate(self) -> None:
+        from ._fixed_step_batch import FixedStepBatch, Process
+        from .renewal_fused import _auto_csr_strategy
+
+        if self.csr_strategy == "auto":
             by_degree = _auto_csr_strategy(self.graph.row_ptr, self.num_nodes)
-            csr_strategy = "thread" if by_degree == "thread" else "warp"
-        self.csr_strategy = csr_strategy
-        self._doses = torch.empty((self.num_nodes, 4), device=self.device)
-        self._first_step = torch.zeros(1, device=self.device, dtype=torch.int64)
-        self._window = None
-        with torch.cuda.device(self.device):
-            # Compile now. Nobody is infected yet, so this step changes nothing.
-            self._launch_kernels(0)
-            if use_cuda_graph:
-                window = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(window):
-                    for offset in range(steps_per_launch):
-                        self._launch_kernels(offset)
-                self._window, self.steps_per_launch = window, steps_per_launch
+            self.csr_strategy = "thread" if by_degree == "thread" else "warp"
+        process = Process(
+            beta=self._beta,
+            latent_law=self._latent_law,
+            infectious_law=self._infectious_law,
+            age_dependent=self._age_dependent,
+            time_step=self._length,
+            rate_unit=self._rate_unit,
+        )
+        self._batch = batch = FixedStepBatch(
+            self.graph,
+            process,
+            traversal=self.csr_strategy,
+            window=self.steps_per_launch if self._use_cuda_graph else 0,
+        )
+        self._infected_at, self._threshold = batch.infected_at, batch.threshold
+        self._latent, self._infectious = batch.latent, batch.infectious
 
     def _start_over(self) -> None:
-        if self._draw_inputs is None:
-            laws = torch.tensor([*self._latent_law, *self._infectious_law], dtype=torch.float64)
-            table = torch.tensor(self._kernels.NDTRI_TABLE, dtype=torch.float64)
-            self._draw_inputs = laws.to(self.device), table.to(self.device)
-        with torch.cuda.device(self.device):
-            self._kernels._fixed_step_draw_kernel[(self._programs(self.num_nodes),)](
-                threshold_ptr=self._threshold,
-                latent_ptr=self._latent,
-                infectious_ptr=self._infectious,
-                infected_at_ptr=self.infected_at,
-                infectious_at_ptr=self.infectious_at,
-                recovered_at_ptr=self.recovered_at,
-                key_ptr=torch.tensor([self._draw_key()], device=self.device),
-                laws_ptr=self._draw_inputs[0],
-                ndtri_table_ptr=self._draw_inputs[1],
-                N=self.num_nodes,
-                BLOCK_SIZE=_SETUP_BLOCK,
-                enable_fp_fusion=True,
-            )
+        self._batch.draw([self._draw_key()])
 
     def _seed_nodes(self, first: int, count: int, state: int) -> None:
-        if self.total_steps or not count:
-            return super()._seed_nodes(first, count, state)
-        key = signed_int64(project_seed(self._stream_seed, INITIAL_CONDITION_DOMAIN))
-        low_bits, high_bits = feistel_widths(self.num_nodes)
-        with torch.cuda.device(self.device):
-            self._kernels._fixed_step_seed_kernel[(self._programs(count),)](
-                latent_ptr=self._latent,
-                infectious_ptr=self._infectious,
-                infected_at_ptr=self.infected_at,
-                infectious_at_ptr=self.infectious_at,
-                recovered_at_ptr=self.recovered_at,
-                order_key_ptr=torch.tensor([key], device=self.device),
-                first=first,
-                count=count,
-                state=state,
-                num_nodes=self.num_nodes,
-                low_bits=low_bits,
-                high_bits=high_bits,
-                BLOCK_SIZE=_SETUP_BLOCK,
-                enable_fp_fusion=True,
-            )
+        if self._now > 0.0:
+            super()._seed_nodes(first, count, state)
+        else:
+            key = project_seed(self._stream_seed, INITIAL_CONDITION_DOMAIN)
+            self._batch.seed([signed_int64(key)], first, count, state)
 
-    def _programs(self, size: int) -> int:
-        return self._kernels.triton.cdiv(size, _SETUP_BLOCK)
+    def _prepare_steps(self) -> None:
+        self._window = None  # the kernels keep their own
+        self._batch.restart(self._origin)
 
-    def _launch(self, steps: int) -> None:
-        step, end = self.total_steps, self.total_steps + steps
-        with torch.cuda.device(self.device):
-            while step < end:
-                self._first_step.fill_(step)
-                if self._window is not None and end - step >= self.steps_per_launch:
-                    self._window.replay()
-                    step += self.steps_per_launch
-                else:
-                    self._launch_kernels(0)
-                    step += 1
+    def _launch(self, first: int, last: int) -> None:
+        self._batch.compute(last)
 
-    def _launch_kernels(self, offset: int) -> None:
-        """Run the internal step ``offset`` steps after ``_first_step``."""
-        cdiv = self._kernels.triton.cdiv
-        self._kernels._fixed_step_dose_kernel[(cdiv(self.num_nodes, 128),)](
-            infectious_at_ptr=self.infectious_at,
-            recovered_at_ptr=self.recovered_at,
-            dose_ptr=self._doses,
-            first_step_ptr=self._first_step,
-            step_offset=offset,
-            time_step=self._time_step,
-            beta=self._beta,
-            mu=self._infectious_law[0],
-            sigma=self._infectious_law[1],
-            N=self.num_nodes,
-            AGE_DEPENDENT=self._age_dependent,
-            BLOCK_SIZE=128,
-            enable_fp_fusion=True,
-        )
-        nodes, lanes = (128, 1) if self.csr_strategy == "thread" else (8, 32)
-        self._kernels._fixed_step_expose_kernel[(cdiv(self.num_nodes, nodes),)](
-            row_ptr_ptr=self.graph.row_ptr,
-            col_ind_ptr=self.graph.col_ind,
-            weights_ptr=self.graph.weights_storage,
-            dose_ptr=self._doses,
-            threshold_ptr=self._threshold,
-            latent_ptr=self._latent,
-            infectious_ptr=self._infectious,
-            infected_at_ptr=self.infected_at,
-            infectious_at_ptr=self.infectious_at,
-            recovered_at_ptr=self.recovered_at,
-            first_step_ptr=self._first_step,
-            step_offset=offset,
-            time_step=self._time_step,
-            N=self.num_nodes,
-            HAS_WEIGHTS=self.graph.has_weights,
-            NODES_PER_BLOCK=nodes,
-            LANES_PER_NODE=lanes,
-            enable_fp_fusion=True,
-        )
+    def _reached(self, times: torch.Tensor) -> torch.Tensor:
+        return self._batch.reached(times)[0]
+
+
+def _fp32(value: float) -> float:
+    """``value`` rounded to fp32."""
+    return float(np.float32(value))
+
+
+def _sum_per_row(graph: GraphCSR, values: torch.Tensor) -> torch.Tensor:
+    """Sum of ``values`` over the incoming edges of every node."""
+    if graph.num_edges == 0:  # segment_reduce rejects empty data in PyTorch 2.0
+        return values.new_zeros(graph.num_nodes)
+    degree = (graph.row_ptr[1:] - graph.row_ptr[:-1]).to(torch.int64)
+    return torch.segment_reduce(values, reduce="sum", lengths=degree)

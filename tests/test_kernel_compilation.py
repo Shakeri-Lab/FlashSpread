@@ -1,0 +1,86 @@
+"""Compile the fixed-step kernels down to GPU binaries, on a machine without a GPU.
+
+The Triton interpreter runs kernels as Python. It accepts code that the compiler rejects,
+such as a reference to a global variable. Triton brings its own compiler for NVIDIA GPUs, so
+that can be tested anywhere.
+"""
+
+import inspect
+import itertools
+
+import pytest
+
+pytest.importorskip("triton", reason="compiling kernels needs Triton")
+
+from flashspread.core import flash_fixed_step_kernel as kernels  # noqa: E402
+
+POINTERS = {
+    "*fp32": "latent infectious infected_at origin window weight times",
+    "*fp64": "laws ndtri_table",
+    "*i64": "key order_key",
+    "*i32": "threshold step counter row source list reached",
+}
+TYPES = {f"{name}_ptr": kind for kind, names in POINTERS.items() for name in names.split()}
+TYPES.update(dict.fromkeys(
+    ("time_step", "beta", "mu", "sigma", "rate_unit", "rate_scale"), "fp32"
+))
+
+
+def _variants():
+    yield "draw", kernels._fixed_step_draw_kernel, dict(BLOCK_SIZE=1024), True
+    yield "seed", kernels._fixed_step_seed_kernel, dict(BLOCK_SIZE=1024), False
+    yield "count", kernels._fixed_step_count_kernel, dict(NODES=128, RUNS=1, TIMES=128), False
+    yield "count, 8 runs", kernels._fixed_step_count_kernel, dict(NODES=16, RUNS=8, TIMES=32), False
+    for weights, age in itertools.product((False, True), repeat=2):
+        mode = dict(HAS_WEIGHTS=weights, AGE_DEPENDENT=age)
+        name = f"{'weights' if weights else 'unit weights'}{', age-dependent' if age else ''}"
+        for end in (False, True):
+            constants = dict(mode, IN_THE_END=end, BLOCK_SIZE=1024)
+            yield f"commit, {name}, {end}", kernels._fixed_step_commit_kernel, constants, False
+        shapes = ((128, 1, 1), (1, 512, 1), (32, 1, 32), (1, 16, 32))
+        if weights or age:
+            shapes = shapes[::3]
+        for then, (nodes, edges, runs) in itertools.product(("solve", "list", "count"), shapes):
+            shape = dict(NODES=nodes, EDGES=edges, RUNS=runs)
+            yield (f"screen, {name}, {then}, {nodes}x{edges}x{runs}",
+                   kernels._fixed_step_screen_kernel, dict(mode, THEN=then, **shape), False)
+        constants = dict(mode, ENTRIES=128, EDGES=8)
+        yield f"solve, {name}", kernels._fixed_step_solve_kernel, constants, False
+
+
+@pytest.mark.parametrize("group", ["draw", "seed", "count", "commit", "screen", "solve"])
+def test_kernels_compile_for_a_gpu(group):
+    compiler = pytest.importorskip("triton.compiler")
+    target = pytest.importorskip("triton.backends.compiler").GPUTarget("cuda", 80, 32)
+    # The interface is internal to Triton and has changed: some versions want the types of
+    # constants in the signature, and older ones call the constants by another name.
+    options = inspect.signature(compiler.ASTSource.__init__).parameters
+    keyword = "constexprs" if "constexprs" in options else "constants"
+    tried = [variant for variant in _variants() if variant[0].startswith(group)]
+    assert tried
+    for name, kernel, constants, fusion in tried:
+        weighted = constants.get("HAS_WEIGHTS", False)
+        types = {**TYPES, "dose_ptr": "*fp32" if weighted else "*i32"}
+        signature = {
+            argument: types.get(argument, "i32")
+            for argument in kernel.arg_names
+            if argument not in constants
+        }
+        all_arguments = {
+            argument: signature.get(argument, "constexpr") for argument in kernel.arg_names
+        }
+        for attempt in (signature, all_arguments):
+            source = compiler.ASTSource(kernel, attempt, **{keyword: constants})
+            try:
+                compiled = compiler.compile(
+                    source, target=target, options={"enable_fp_fusion": fusion}
+                )
+                break
+            except Exception as exc:  # noqa: BLE001 - reported below
+                error = exc
+        else:
+            pytest.fail(f"{name}: {error}")
+        ptx = compiled.asm["ptx"]
+        # Constant transmission promises the bits of the CPU engine: IEEE operations only.
+        if not fusion and not constants.get("AGE_DEPENDENT", False):
+            assert "fma" not in ptx and "div.full" not in ptx and "div.approx" not in ptx, name

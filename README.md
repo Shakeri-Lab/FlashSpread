@@ -12,8 +12,8 @@ trajectories.
 
 - **One scalar API.** `Simulator` selects the Markovian or renewal family, resolves the
   device, owns reproducible random streams, and records a `Trajectory`.
-- **Fixed steps for SEIR.** The built-in SEIR model runs in equal steps, by default up to
-  a quarter of its median latent period, and keeps the event times of every node.
+- **Fixed steps for SEIR.** The built-in SEIR model runs in long equal steps. It solves for
+  the time of every infection within them and keeps the event times of every node.
 - **Current-rate adaptive execution.** With adaptive steps, susceptible CSR traversal,
   log-normal hazard evaluation, and compact rate-bound partials are fused; device
   reductions and a finalizer select the current step's `tau`, then a transition kernel
@@ -117,11 +117,10 @@ shedding by the source node's current I-to-R hazard.
 
 The built-in SEIR model runs in equal time steps by default. Each node draws its latent
 period, its infectious period, and an infection threshold once. It is infected when the
-infectious dose received from its neighbors reaches the threshold. There are no hazards to
-follow, so the step can be long: a quarter of the median latent period, or less if the
-infectious period is short or transmission is fast, rounded down to a power of two. That is
-one day for the model above. `sim.engine.time_step` holds the step in use, and
-`EngineConfig(time_step=...)` changes it.
+infectious dose received from its neighbors reaches the threshold, and the engine solves for
+that time. There are no hazards to follow, so the step can be long. It is a short latent
+period, the 15% quantile, rounded down to a power of two: two days for the model above.
+`sim.engine.time_step` holds the step in use, and `EngineConfig(time_step=...)` changes it.
 
 `EngineConfig(stepping="adaptive")` chooses every step from the current rates instead. All
 other models and the ensembles work this way, and so did SEIR in earlier versions of
@@ -130,29 +129,29 @@ two compare for the model above on a random degree-8 graph:
 
 | Default settings | Steps to day 80 | Largest error, 10,000 nodes | Time, 100,000 nodes on four CPU cores |
 |---|---:|---|---:|
-| Fixed | 80 | 0.1% of the population | 0.2 s |
+| Fixed | 41 | 0.03% of the population | 0.2 s |
 | Adaptive | about 1,600 | 0.8% of the population, runs 0.2 days late | 11 s |
 
-The error is that of the mean number of infectious nodes, against 3,000 exact event-driven
-simulations. [GPU timings](#fixed-and-adaptive-steps-on-a-gpu) are below.
+For fixed steps, this is the largest error of the infectious curve in any of 60 runs, against
+the exact solution for the same random numbers. A typical run is off by less than one node.
+For adaptive steps, it is the error of the mean curve against 3,000 exact simulations.
+[GPU timings](#fixed-and-adaptive-steps-on-a-gpu) are below.
 
-Apart from rounding, the fixed step does not change which nodes are infected in the end,
-only when. The tests repeat five cases with an eightfold finer step, among them fast
-transmission, many contacts, and a short infectious period, and the epidemic curves move by
-less than 0.5% of the population. To check your own case, repeat it with the same `seed` and
-half the step. Both runs use the same random draws, so the difference between them is mostly
-the error of the longer step:
+The fixed step does not change which nodes are infected in the end, only when. Over 48 random
+models and graphs, a third of them with strongly varying edge weights, the default step
+infected exactly the nodes of the exact solution, and the infectious curve was off by at most
+0.03% of the population. To check your own case, ask the engine how far off it is. This needs
+no second simulation:
 
 ```python
-config = fs.EngineConfig(time_step=sim.engine.time_step / 2)
-finer = fs.Simulator(graph, model, seed=0, config=config).seed_infection(100)
-print(trajectory["I"] - finer.run(until=50.0)["I"])
+engine = sim.engine
+errors = engine.infection_time_errors()     # estimated error of each infection time
+print(float(errors.max()), float((errors > 0.01).double().mean()))
 ```
 
 Because event times are kept, you can also count nodes at any past time:
 
 ```python
-engine = sim.engine
 engine.infected_at          # when each node was infected; also infectious_at, recovered_at
 engine.counts_at([0.5, 12.25])                           # S, E, I, R at these times
 ```
@@ -222,7 +221,7 @@ config = fs.EngineConfig(
     compact=False,
     batch_steps=None,       # steps per CUDA Graph replay: 50, or 10 fixed ones
     stepping="auto",        # auto | adaptive | fixed (built-in SEIR only)
-    time_step=None,         # fixed steps only; None derives it from model and graph
+    time_step=None,         # fixed steps only; None derives it from the latent period
     epsilon=None,           # adaptive steps only: 0.03
     tau_max=None,           # adaptive steps only: 0.1 for renewal models, 1.0 for Markovian
 )
@@ -322,19 +321,22 @@ whole simulation step is one monolithic kernel.
 
 ### Renewal family with fixed steps
 
-Random numbers are drawn when a run starts or its state is set, never inside a step. On
-CUDA, one step launches two kernels:
+Random numbers are drawn when a run starts or its state is set, never inside a step. One
+step has three parts:
 
-1. Write the dose each node has put out by the start of the step, by one third and two
-   thirds of it, and by its end. The dose is `beta` times the node's infectious time so far
-   or, for age-dependent transmission, `beta` times its cumulative I-to-R hazard.
-2. Sum these four doses over the incoming edges of each susceptible node. If the sum reaches
-   the node's threshold by the end of the step, interpolate the infection time and store the
-   times of all three transitions.
+1. Work out from when to when the nodes infected lately are infectious, and write the dose
+   each source has put out by the end of the step. The dose is `beta` times the infectious
+   time so far or, for age-dependent transmission, `beta` times the cumulative I-to-R hazard.
+2. Sum this dose over the incoming edges of each susceptible node. If the sum reaches the
+   node's threshold, the node is infected in this step.
+3. For these nodes only, solve for the time at which the dose reaches the threshold, with
+   Newton's method on the event times of their sources.
 
-A node infected in one step is a source from the next, including the dose it has put out by
-then. No transmission is lost, and the timing error falls roughly with the square of the
-step.
+The next step adds any dose that a newly infected node put out before it was seen, and solves
+again for the nodes this affects. The engine therefore keeps one step ahead of its clock, and
+returned results never change. On CUDA, parts 2 and 3 share a kernel on graphs of up to about
+a million nodes. Larger graphs use a separate launch that works through a list. When no
+present infection can cause another one, the remaining steps are skipped.
 
 ### Ensemble family
 
@@ -346,7 +348,7 @@ and transition hooks.
 
 ## Numerical semantics
 
-[Fixed steps](#fixed-and-adaptive-steps) delay or advance events slightly, but lose none.
+[Fixed steps](#fixed-and-adaptive-steps) shift a few infection times slightly, but lose none.
 Adaptive Bernoulli tau-leaping is an approximation to the continuous-time process.
 `epsilon` controls the renewal per-step hazard scale; `max_prob` and `theta` control
 Markovian adaptation; `tau_max` caps one internal leap.
@@ -363,8 +365,8 @@ beyond the requested horizon. `trajectory.times[-1]` is the actual end time. Eag
 execution gives one-step granularity; smaller `batch_steps` gives tighter batched
 granularity. The fused scalar CUDA Graph engine double-buffers and rounds an odd requested
 batch size up to the next even value; inspect `sim.steps_per_launch` for the effective
-window. With fixed steps, a run always ends at the first step at or beyond the horizon, and
-samples are exact multiples of `record_every`.
+window. With fixed steps, a run ends exactly at the horizon, and samples are exact multiples of
+`record_every`.
 
 Without `seed=`, each simulation or ensemble draws a fresh seed, so unseeded replicates are
 independent. Read it back from `sim.seed` or `engine.seed` to repeat a run. Seeds control
@@ -440,8 +442,8 @@ compute-bound or memory-bound classification is asserted.
 
 ### Fixed and adaptive steps on a GPU
 
-Wall time of `run(until=80)` for the SEIR model of the quick start, from 1% exposed and with
-default settings:
+Wall time of `run(until=80)` for the SEIR model of the quick start, from 1% exposed. The fixed
+steps are those of version 1, one day long; version 2 has not been timed yet:
 
 | Graph | Nodes | Adaptive | Fixed | Speedup |
 |---|---:|---:|---:|---:|

@@ -337,9 +337,9 @@ class Simulator:
         Records the initial state, then every ``record_every`` time units, then the
         final state.
 
-        With fixed steps, the default for the built-in SEIR model, the run ends at the
-        first step at or past ``until``, batched or not. Samples are exact multiples of
-        ``record_every`` after the start, because the engine keeps event times.
+        With fixed steps, the default for the built-in SEIR model, the run ends exactly at
+        ``until``. Samples are exact multiples of ``record_every`` after the start,
+        because the engine keeps event times.
 
         .. warning::
            **With adaptive steps, sample and stop times are granular, not exact.**

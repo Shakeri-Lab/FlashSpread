@@ -204,7 +204,7 @@ class EngineConfig:
     allocates memory or captures a CUDA Graph.
 
     ``stepping="fixed"`` advances the built-in SEIR model in equal steps of
-    ``time_step``; ``None`` derives the step from the model and the graph. See
+    ``time_step``; ``None`` derives the step from the latent period. See
     :class:`~flashspread.engines.renewal_fixed_step.RenewalEngineFixedStep`.
 
     ``stepping="adaptive"`` chooses every step from the current rates. ``epsilon``

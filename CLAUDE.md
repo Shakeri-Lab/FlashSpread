@@ -99,21 +99,29 @@ rule. The README and `results/gpu_review_check/` have the accuracy and timings b
   `tests/test_random_streams.py` holds values that must never change after 2.0.
 - `seed_infection` takes nodes from one keyed random order (`host_rng.random_nodes`). It
   leaves all other nodes alone, and further calls take further nodes.
-- No dose is lost between steps, so apart from rounding the set of nodes ever infected does
-  not depend on the step. Compare event times node by node with an exact solution, not only
-  averages.
-- The three event-time arrays are the state. `state`, `age`, and all counts are derived from
-  them, and `Simulator.run` samples them afterwards through `counts_at`.
-- The dose kernel finishes before the expose kernel starts, and no program reads what
+- No dose is lost between steps, so the set of nodes ever infected does not depend on the
+  step. Compare event times node by node with an exact solution, not only averages.
+- Infection time, latent period, and infectious period are the state. Everything else is
+  derived from them, and `Simulator.run` samples them afterwards through `counts_at`.
+- Results are final one step later, so the engine keeps one step ahead of its clock. Never
+  return an event ahead of the clock, and never change one behind it: `run(40)` followed by
+  `run(80)` must give the bits of `run(80)`.
+- Doses are integers in units of `2**-22`, rounded edge by edge, so sums do not depend on the
+  order of the edges. All other arithmetic is single IEEE fp32 operations. Compile these
+  kernels with `enable_fp_fusion=False` and divide with `tl.math.div_rn`. For constant
+  transmission the kernels must then give the bits of the PyTorch engine.
+- The commit kernel finishes before the screen kernel starts, and no program reads what
   another program of the same launch writes.
+- The Triton interpreter accepts code that the compiler rejects.
+  `tests/test_kernel_compilation.py` compiles every kernel without a GPU; add new variants.
 - `EngineConfig` never ignores an adaptive-only setting: it selects adaptive steps with
   `stepping="auto"` and is rejected with `stepping="fixed"` or `time_step`. Legacy engine
   keywords always select adaptive steps.
-- `default_time_step` is one day for the quick-start SEIR model (`beta=0.25`, `mean_ei=5`,
-  `median_ei=4`, `mean_ir=7.5`, `median_ir=5`, degree 8). A shorter infectious period, faster
-  transmission, or more contacts shorten it. Without that, the epidemic curve was off by up to
-  2.3% of the population at 64 times that transmission rate. When changing the rule,
-  compare with a much finer step or exact simulation over a wide range of models and graphs.
+- `default_time_step` is the 15% quantile of the latent period, rounded down to a power of
+  two: two days for the quick-start SEIR model. Errors come only from nodes that are infected
+  and turn infectious within a step or two. When changing the rule, compare with exact
+  simulation over a wide range of models and graphs.
+- `infection_time_errors()` finds stepping errors without a reference simulation.
 
 ### Ensembles
 
@@ -133,8 +141,8 @@ per-replica reductions, and a tiled transition phase.
   next even value. Read `sim.steps_per_launch` for the effective window.
 - `run(until=T)` stops at the first completed internal step or replay window at or beyond
   `T`; `trajectory.times[-1]` is the actual end time. Recording is sampled at completed
-  steps/windows, not interpolated or backfilled. Fixed steps differ: the run ends at the
-  first step at or beyond `T`, and samples are exact.
+  steps/windows, not interpolated or backfilled. Fixed steps differ: the run ends exactly at
+  `T`, and samples are exact.
 - `EngineConfig.batch_steps` is `None` until resolved: 50 adaptive steps, or 10 fixed ones.
   `epsilon` is `None` too, so that asking for its default of 0.03 selects adaptive steps.
 - `compact=True` requires fused CUDA Graph execution with thread traversal. If traversal is
@@ -186,10 +194,12 @@ let the `tl.static_assert` in `_bernoulli_from_words` enforce it.
   adaptive steps and now differ from earlier versions (see tag `jocs-submission` for the
   earlier adaptive-default snapshot). `stepping="adaptive"`, any adaptive-only setting, or
   any legacy engine keyword still selects the adaptive engines, whose seeded trajectories are
-  bitwise unchanged. Two things to know when porting code: `Simulator.step()` now covers one
-  day of the quick-start SEIR model on CPU and ten on CUDA, so set `time_step` and
-  `batch_steps` for finer control; and `engine.state` and `engine.age` are computed on access,
-  so change them through `set_initial_state`, not in place.
+  bitwise unchanged. Two things to know when porting code: `Simulator.step()` now covers two
+  days of the quick-start SEIR model on CPU and twenty on CUDA, so set `time_step` and
+  `batch_steps` for finer control; and `engine.state`, `engine.age`, and the event times are
+  computed on access, so change them through `set_initial_state`, not in place.
+- **Exact infection times.** Version 2 solves for infection times where version 1 interpolated,
+  takes longer steps, and chooses other initial nodes. All seeded fixed-step results differ.
 - **Ensemble trajectories: version-dependent, and the A100 baseline is unaffected.** The
   historical packed 64-bit counter collapsed every transition probability to `p * 2**-32`
   *only on the Triton versions that widen the Philox words*. Measured with the historical
@@ -321,6 +331,7 @@ flashspread/
 │   ├── renewal.py              # renewal reference variants
 │   ├── renewal_fused.py        # fused scalar CUDA execution
 │   ├── renewal_fixed_step.py   # fixed-step SEIR, PyTorch and CUDA
+│   ├── _fixed_step_batch.py    # its GPU arrays, launches, and CUDA Graphs
 │   └── ensemble.py             # reference/tiled shared-graph ensembles
 ├── models/                     # SIS, SIR, SEIR, and hazard functions
 └── core/
@@ -328,7 +339,7 @@ flashspread/
     ├── flash_neighbor.py       # CSR influence kernels
     ├── flash_markovian.py      # Markovian Triton kernels
     ├── flash_renewal_kernel.py # fused renewal kernels/finalizer
-    ├── flash_fixed_step_kernel.py # fixed-step dose and exposure kernels
+    ├── flash_fixed_step_kernel.py # fixed-step kernels
     ├── flash_ensemble*.py      # tiled ensemble kernels
     └── host_rng.py             # seed normalization and host streams
 
