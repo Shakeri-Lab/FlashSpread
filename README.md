@@ -15,6 +15,8 @@ in version 2 and how to move from version 1.
   device, owns reproducible random streams, and records a `Trajectory`.
 - **Fixed steps for SEIR.** The built-in SEIR model runs in long equal steps. It solves for
   the time of every infection within them and keeps the event times of every node.
+- **Schedules, vaccines, isolation.** Transmission can change over time, holding times can
+  follow any law, and interventions apply to random or chosen nodes.
 - **Current-rate adaptive execution.** With adaptive steps, susceptible CSR traversal,
   log-normal hazard evaluation, and compact rate-bound partials are fused; device
   reductions and a finalizer select the current step's `tau`, then a transition kernel
@@ -216,6 +218,53 @@ print(effect.mean(), effect.std() / 50**0.5)    # change of the peak, and its st
 
 In a test with 10,000 nodes, this took 7 to 69 times fewer runs than independent random
 numbers, depending on the outcome of interest.
+
+### Lockdowns, vaccines, and other holding times
+
+The SEIR model takes a transmission rate that changes over time, any law for its holding times,
+and interventions. All of it works in single runs and in ensembles.
+
+```python
+import flashspread as fs
+
+graph = fs.regular_graph(5_000, degree=8, seed=2, algorithm="circulant")
+week = fs.Schedule([0, 5], [1.0, 0.6], period=7)            # less contact on weekends
+lockdown = fs.Schedule([0, 30, 75], [1.0, 0.4, 0.8])        # from day 30, eased on day 75
+
+model = fs.SEIRModel(
+    beta=0.08 * week * lockdown,
+    latent=fs.Gamma(mean=5.0, shape=3),
+    infectious=fs.Weibull(mean=7.5, shape=2),
+    interventions=[
+        fs.Vaccination(time=40, share=0.5, efficacy=0.8),   # half of all nodes on day 40
+        fs.Isolation(after=2.0, share=0.3, start=20),       # 30% isolate after two days
+    ],
+)
+runs = fs.Ensemble(graph, model, replicas=20, seed=2).seed_infection(50).run(until=150.0)
+print(runs.final_attack_rate.mean())     # 0.45, and 0.84 without the interventions
+```
+
+| Holding time | |
+|---|---|
+| `LogNormal(mean, median)` | the default of the model |
+| `Gamma(mean, shape)` | the Erlang law if `shape` is an integer |
+| `Weibull(mean, shape)`, `Exponential(mean)` | |
+| `Fixed(value)` | the same for every node |
+| `Empirical(observed)` | the law of a sample |
+
+A leaky vaccine lowers the rate of infection of every vaccinated node by `efficacy`, and with
+`leaky=False` it protects fully with that probability. Isolated nodes stop infecting others but
+count as infectious until they recover. With the same seed, a run with and one without an
+intervention share all random numbers, so ensembles can be compared run by run.
+
+To make some nodes more susceptible or more infectious than others, use
+`graph.with_node_factors(susceptibility, infectiousness)`, which works with every model.
+
+These features need fixed steps, which are the default. In 60 random combinations of schedules,
+laws, vaccines, and isolation, the default step infected exactly the nodes of the exact solution
+for the same random numbers.
+
+### Ensembles with adaptive steps
 
 Adaptive steps have an ensemble engine of their own, for any model. Its runs have independent
 clocks, so it returns states rather than trajectories:

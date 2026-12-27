@@ -426,6 +426,33 @@ class GraphCSR:
             incoming=self.incoming,
         )
 
+    def with_node_factors(self, susceptibility=None, infectiousness=None) -> "GraphCSR":
+        """Return a new graph whose weights include factors of the nodes at both ends.
+
+        The weight of an edge is multiplied by the ``infectiousness`` of its source and the
+        ``susceptibility`` of its target. Each argument holds one number per node.
+        """
+        first, second = susceptibility, infectiousness  # of this graph's rows and columns
+        if not self.incoming:
+            first, second = second, first
+        weights = self.weights_storage.to(torch.float32)
+        if not self.has_weights:
+            weights = torch.ones(self.num_edges, device=self.row_ptr.device)
+        for factor, of_rows in ((first, True), (second, False)):
+            if factor is None:
+                continue
+            factor = torch.as_tensor(factor, dtype=torch.float32, device=weights.device)
+            if factor.shape != (self.num_nodes,):
+                raise ValueError(f"node factors must have shape [{self.num_nodes}]")
+            if not bool(torch.isfinite(factor).all()) or bool((factor < 0.0).any()):
+                raise ValueError("node factors must be finite and not negative")
+            if of_rows:
+                degree = (self.row_ptr[1:] - self.row_ptr[:-1]).to(torch.int64)
+                weights = weights * torch.repeat_interleave(factor, degree)
+            else:
+                weights = weights * factor[self.col_ind.to(torch.int64)]
+        return self.with_weights(weights)
+
     def to_bf16_weights(self) -> "GraphCSR":
         """Return a copy with weights downcast to bfloat16.
 

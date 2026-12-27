@@ -18,6 +18,7 @@ from __future__ import annotations
 from dataclasses import replace
 import operator
 
+import numpy as np
 import torch
 
 from .config import EngineConfig
@@ -38,7 +39,7 @@ _BATCH_ENTRIES = 1 << 25
 # Array offsets are int32, and one entry takes up to three numbers in an array.
 _MAX_ENTRIES = 1 << 29
 # Memory per entry, and the share of the free memory that a batch may take.
-_BYTES_PER_ENTRY = 36
+_BYTES_PER_ENTRY = 40
 _MEMORY_SHARE = 0.6
 
 
@@ -215,8 +216,13 @@ class Ensemble:
                 window=window,
             )
         batch, until = self._batch, times[-1]
+        # Vaccinations stop the steps. Each part begins where the last one ended.
+        plans = [plan for plan in engine._plans if plan[1].time < until]
         engine.reset()
-        steps = engine._steps_until(until) if until > 0.0 else 0
+        steps = []
+        for stop in [policy.time for _, policy in plans] + [until]:
+            steps.append(engine._steps_until(stop) if stop > engine._origin else 0)
+            engine._origin = float(np.float32(stop))
         for first in range(0, self.replicas, batch.num_runs):
             wanted = min(batch.num_runs, self.replicas - first)
             # The last batch may compute runs that nobody asked for.
@@ -227,9 +233,21 @@ class Ensemble:
                 batch.set_state(*self._state, draw_keys)
             for start, count, state in self._seeds:
                 batch.seed(order_keys, start, count, state)
-            batch.compute(steps)
+            batch.draw_isolation(draw_keys)
+            for (index, policy), last in zip(plans, steps):
+                batch.compute(last)
+                now = float(np.float32(policy.time))
+                batch.vaccinate(index, policy, now, draw_keys, self._chosen(policy))
+            batch.compute(steps[-1])
             counts = engine._compartments(batch.reached(torch.tensor(times)))[:wanted]
             yield counts, batch.infection_times(until)[:wanted] if keep_infection_times else None
+
+    def _chosen(self, policy) -> torch.Tensor | None:
+        """Which places in the batch belong to the nodes that a vaccination names."""
+        chosen = self._engine._chosen(policy)
+        if chosen is None or self._batch.numbers is None:
+            return chosen
+        return chosen[self._batch.numbers]
 
     def _batch_width(self) -> int:
         """Number of runs to keep on the GPU at a time."""

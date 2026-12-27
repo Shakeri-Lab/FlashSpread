@@ -1,0 +1,379 @@
+"""Schedules, holding times, vaccination, and isolation, against an exact solution."""
+
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+import torch
+
+import flashspread as fs
+from flashspread.engines import (
+    RenewalEngineFixedStep,
+    create_ensemble_engine,
+    create_renewal_engine,
+)
+from flashspread.engines.renewal_fixed_step import DOSE_UNITS, default_time_step
+
+from .conftest import requires_triton_interpreter
+from .test_fixed_step import _contacts, _graph
+
+WEEK = fs.Schedule([0, 5], [1.0, 0.4], period=7)
+LOCKDOWN = fs.Schedule([0, 12, 26.5], [1.0, 0.2, 0.7])
+FEATURES = {
+    "schedule": dict(beta=0.12 * WEEK * LOCKDOWN),
+    "holding times": dict(latent=fs.Gamma(5.0, shape=3.0), infectious=fs.Weibull(7.0, shape=2.0)),
+    "isolation": dict(interventions=[fs.Isolation(after=1.5, share=0.6, start=10.0)]),
+    "leaky vaccine": dict(interventions=[fs.Vaccination(time=9.3, share=0.6, efficacy=0.8)]),
+    "two vaccines": dict(
+        interventions=[
+            fs.Vaccination(time=14.0, share=0.5, efficacy=0.7, leaky=False),
+            fs.Vaccination(time=0.0, share=1.0, efficacy=0.6, nodes=range(60)),
+        ]
+    ),
+    "everything": dict(
+        beta=0.15 * LOCKDOWN,
+        latent=fs.Fixed(3.0),
+        infectious=fs.Exponential(8.0),
+        interventions=[
+            fs.Vaccination(time=5.5, share=0.3, efficacy=0.5),
+            fs.Isolation(after=3.0, share=0.5),
+            fs.Vaccination(time=21.0, share=0.4),
+        ],
+    ),
+}
+
+
+def _model(**overrides):
+    laws = dict(latent=fs.LogNormal(5.0, 4.0), infectious=fs.LogNormal(7.5, 5.0))
+    return fs.SEIRModel(**{"beta": 0.1, **laws, **overrides})
+
+
+def _exact_infection_times(contacts, engine, until):
+    """Solve event by event for the random numbers of an engine at time zero.
+
+    Between events every node receives dose at a constant rate, so the next infection
+    follows from a division. An independent account of every feature.
+    """
+    n, model = len(contacts), engine.model
+    infected = engine._infected_at.double().numpy().copy()
+    threshold = engine._threshold.double().numpy() / DOSE_UNITS
+    latent, period = engine._latent.double().numpy(), engine._infectious.double().numpy()
+    protection, sheds_for, isolation_start, changes, vaccinations = np.ones(n), period, 0.0, [], []
+    for index, policy in enumerate(model.interventions):
+        uniform = engine._policy_uniform(index).numpy()
+        if isinstance(policy, fs.Isolation):
+            isolation_start = policy.start
+            sheds_for = np.where(uniform < policy.share, policy.after, np.inf)
+        else:
+            allowed = np.ones(n, bool)
+            if policy.nodes is not None:
+                allowed = np.isin(np.arange(n), policy.nodes)
+            vaccinations.append((policy.time, policy, uniform, allowed))
+    starts, rates = np.zeros(1), np.array([model.beta])
+    if isinstance(model.beta, fs.Schedule):
+        starts, rates, _ = model.beta.segments(1 << 14)
+        changes = starts[starts < until].astype(float).tolist()
+    vaccinations.sort(key=lambda item: item[0])
+
+    dose, now = np.zeros(n), 0.0
+    while now < until:
+        while vaccinations and vaccinations[0][0] <= now:
+            _, policy, uniform, allowed = vaccinations.pop(0)
+            if policy.leaky:
+                protection[allowed & (uniform < policy.share)] *= 1.0 - policy.efficacy
+            else:
+                protection[allowed & (uniform < policy.share * policy.efficacy)] = 0.0
+        begin = infected + latent
+        end = np.minimum(begin + period, np.maximum(begin + sheds_for, isolation_start))
+        beta = rates[np.searchsorted(starts, now, side="right") - 1]
+        rate = protection * beta * (contacts @ ((begin <= now) & (now < end)))
+        at_risk = np.isinf(infected) & (rate > 0)
+        reached = np.full(n, np.inf)
+        reached[at_risk] = now + (threshold - dose)[at_risk] / rate[at_risk]
+        node = int(reached.argmin())
+        others = np.concatenate([begin, end, changes, [item[0] for item in vaccinations], [until]])
+        upcoming = min(reached[node], others[others > now].min())
+        dose += rate * (upcoming - now)
+        now = upcoming
+        if reached[node] == upcoming:
+            infected[node] = upcoming
+    return np.where(infected <= until, infected, np.inf)
+
+
+@pytest.mark.parametrize("weighted", [True, False])
+@pytest.mark.parametrize("name", FEATURES)
+def test_infection_times_are_those_of_the_exact_solution(name, weighted):
+    n = 400
+    contacts = _contacts(n) if weighted else (_contacts(n) > 0).astype(float)
+    engine = RenewalEngineFixedStep(_graph(contacts), _model(**FEATURES[name]), seed=6)
+    engine.seed_infection(12)
+    exact = _exact_infection_times(contacts, engine, 45.0)
+    plain = RenewalEngineFixedStep(_graph(contacts), _model(), seed=6)
+    plain.seed_infection(12)
+    for target in (3.0, 9.3, 20.2, 45.0):  # stopping anywhere changes nothing
+        engine.simulate_until(target)
+    plain.simulate_until(45.0)
+    times = engine.infected_at.double().numpy()
+    ever = np.isfinite(exact)
+    assert 0.15 * n < ever.sum() < 0.98 * n
+    # The feature matters, and the engine gets it right.
+    without = np.nan_to_num(plain.infected_at.numpy(), posinf=99.0)
+    assert (np.abs(without - np.nan_to_num(times, posinf=99.0)) > 0.1).mean() > 0.3
+    assert (np.isfinite(times) != ever).sum() <= 1  # at the very end
+    both = ever & np.isfinite(times)
+    error = np.abs(times[both] - exact[both])
+    assert np.median(error) < 1e-4
+    assert (error > 0.01).mean() < 0.02
+    # A run in one go gives the same bits.
+    again = RenewalEngineFixedStep(_graph(contacts), _model(**FEATURES[name]), seed=6)
+    again.seed_infection(12)
+    again.simulate_until(45.0)
+    assert torch.equal(again.infected_at, engine.infected_at)
+
+
+def test_schedules():
+    both = 0.25 * WEEK * LOCKDOWN
+    times = np.array([0.0, 4.9, 5.0, 6.9, 7.0, 12.0, 13.0, 26.4, 26.6, 703.0])
+    expected = 0.25 * np.where(times % 7 < 5, 1.0, 0.4) * np.select(
+        [times < 12, times < 26.5], [1.0, 0.2], 0.7
+    )
+    np.testing.assert_allclose(both(times), expected)
+    assert both(6.0) == pytest.approx(0.1) and both.largest == 0.25 and both.is_periodic
+    starts, values, end = both.segments(1_000)
+    assert 800 < starts.size <= 1_000 and end > 2_500
+    np.testing.assert_allclose(values, both(starts + 1e-3))
+    assert LOCKDOWN.segments(3)[2] == math.inf and not LOCKDOWN.is_periodic
+    assert repr(2 * WEEK) == "2 * Schedule([0.0, 5.0], [1.0, 0.4], period=7)"
+    for bad in (
+        lambda: fs.Schedule([], []),
+        lambda: fs.Schedule([1.0], [1.0]),
+        lambda: fs.Schedule([0.0, 0.0], [1.0, 2.0]),
+        lambda: fs.Schedule([0.0, 1.0], [1.0]),
+        lambda: fs.Schedule([0.0], [-1.0]),
+        lambda: fs.Schedule([0.0, 5.0], [1.0, 2.0], period=5.0),
+        lambda: LOCKDOWN * -1.0,
+        lambda: LOCKDOWN.segments(2),
+    ):
+        with pytest.raises(ValueError):
+            bad()
+    with pytest.raises(TypeError):
+        LOCKDOWN * "a"
+
+
+def test_a_constant_schedule_is_a_constant():
+    graph = _graph(_contacts(200))
+    runs = []
+    for beta in (0.125, fs.Schedule([0], [0.125]), fs.Schedule([0, 4], [0.125, 0.125], period=8)):
+        engine = RenewalEngineFixedStep(graph, _model(beta=beta), seed=1)
+        engine.seed_infection(5)
+        engine.simulate_until(60.0)
+        runs.append(engine.infected_at)
+    torch.testing.assert_close(runs[1], runs[0], rtol=1e-4, atol=1e-3)
+    torch.testing.assert_close(runs[2], runs[0], rtol=1e-4, atol=1e-3)
+
+
+def test_a_schedule_that_repeats_ends_somewhere():
+    engine = RenewalEngineFixedStep(
+        _graph(_contacts(20)), _model(beta=fs.Schedule([0, 0.5], [0.1, 0.2], period=1.0))
+    )
+    with pytest.raises(OverflowError, match="written out up to time"):
+        engine.simulate_until(1e5)
+
+
+@pytest.mark.parametrize(
+    ("law", "reference"),
+    [
+        (fs.LogNormal(5.0, 4.0), lambda st: st.lognorm(math.sqrt(2 * math.log(1.25)), scale=4.0)),
+        (fs.Gamma(7.0, shape=3.0), lambda st: st.gamma(3.0, scale=7.0 / 3.0)),
+        (fs.Gamma(2.0, shape=0.4), lambda st: st.gamma(0.4, scale=5.0)),
+        (fs.Weibull(5.0, shape=2.0), lambda st: st.weibull_min(2.0, scale=5.0 / math.gamma(1.5))),
+        (fs.Exponential(4.0), lambda st: st.expon(scale=4.0)),
+    ],
+    ids=str,
+)
+def test_holding_times_follow_their_law(law, reference):
+    reference = reference(pytest.importorskip("scipy.stats"))
+    uniform = torch.cat([
+        torch.linspace(0.001, 0.999, 5_000, dtype=torch.float64),
+        torch.logspace(-15.9, -3, 200, dtype=torch.float64),
+        1.0 - torch.logspace(-15.5, -3, 200, dtype=torch.float64),
+    ])
+    drawn = law.draw(uniform).numpy()
+    np.testing.assert_allclose(drawn, reference.isf(uniform.numpy()), rtol=2e-7)
+    np.testing.assert_allclose(
+        law.survival(torch.from_numpy(drawn)).numpy(), uniform.numpy(), rtol=1e-5, atol=1e-16
+    )
+    assert law.quantile(0.15) == pytest.approx(reference.ppf(0.15), rel=1e-7)
+    assert law.mean == pytest.approx(reference.mean())
+
+
+def test_fixed_and_observed_holding_times():
+    uniform = torch.rand(20_000, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    assert law_values(fs.Fixed(3.0), uniform) == {3.0}
+    observed = np.random.default_rng(0).gamma(3.0, 2.0, 500)
+    drawn = fs.Empirical(observed).draw(uniform).numpy()
+    assert observed.min() <= drawn.min() and drawn.max() <= observed.max() * (1 + 1e-12)
+    for share in (0.1, 0.5, 0.9):
+        assert np.quantile(drawn, share) == pytest.approx(np.quantile(observed, share), rel=0.03)
+    for bad in (lambda: fs.Gamma(0.0, 1.0), lambda: fs.LogNormal(4.0, 5.0),
+                lambda: fs.Exponential(3.0, 2.0), lambda: fs.Empirical([1.0]),
+                lambda: fs.Empirical([1.0, -2.0]), lambda: fs.Fixed(float("inf"))):
+        with pytest.raises(ValueError):
+            bad()
+
+
+def law_values(law, uniform):
+    return set(law.draw(uniform).float().tolist())
+
+
+def test_default_step_follows_the_latent_period():
+    for latent, step in ((fs.Fixed(4.0), 4.0), (fs.Exponential(5.0), 0.5),
+                         (fs.Gamma(5.0, shape=3.0), 2.0), (fs.LogNormal(5.0, 4.0), 2.0)):
+        assert default_time_step(_model(latent=latent)) == step
+
+
+def test_only_fixed_steps_have_these_features():
+    graph = _graph(_contacts(150))
+    for features in FEATURES.values():
+        model = _model(**features)
+        assert model.needs_fixed_steps
+        fs.Simulator(graph, model, device="cpu").seed_infection(2).run(until=3.0)
+        for config in (fs.EngineConfig(stepping="adaptive"), fs.EngineConfig(epsilon=0.02)):
+            with pytest.raises(TypeError, match="need fixed steps"):
+                fs.Simulator(graph, model, device="cpu", config=config)
+        for create in (
+            lambda: create_ensemble_engine(graph, model, 2, device="cpu"),
+            lambda: create_renewal_engine(
+                graph, model, device="cpu", use_fused=False, use_cuda_graph=False
+            ),
+        ):
+            with pytest.raises(TypeError, match="need fixed steps"):
+                create()
+        if "beta" in features or "infectious" in features:
+            config = fs.EngineConfig(transmission="age_dependent")
+            with pytest.raises(ValueError, match="age-dependent"):
+                fs.Simulator(graph, model, device="cpu", config=config)
+    # A log-normal law is what the model has always had.
+    assert not _model().needs_fixed_steps
+    assert (_model().mean_ei, _model().median_ir) == (5.0, 5.0)
+    for bad in (dict(latent=5.0), dict(interventions=["vaccine"])):
+        with pytest.raises(TypeError):
+            _model(**bad)
+    with pytest.raises(ValueError, match="one Isolation"):
+        _model(interventions=[fs.Isolation(1.0), fs.Isolation(2.0)])
+    for bad in (dict(share=1.2), dict(share=0.5, efficacy=-0.1), dict(share=0.5, time=-1.0)):
+        with pytest.raises(ValueError):
+            fs.Vaccination(**{"time": 1.0, **bad})
+
+
+def test_node_factors_are_edge_weights():
+    contacts = _contacts(60)
+    rng = np.random.default_rng(4)
+    susceptible, infectious = rng.uniform(0, 2, (2, 60)).astype(np.float32)
+    for graph, weights in (
+        (_graph(contacts), contacts), (_graph((contacts > 0).astype(float)), contacts > 0)
+    ):
+        for given in (graph, graph.transpose()):
+            changed = given.with_node_factors(susceptible, infectious)
+            changed = changed if changed.incoming else changed.transpose()
+            # Rows are targets.
+            row = np.repeat(np.arange(60), np.diff(changed.row_ptr.numpy()))
+            dense = np.zeros((60, 60))
+            dense[row, changed.col_ind.numpy()] = changed.weights.numpy()
+            np.testing.assert_allclose(
+                dense, susceptible[:, None] * weights * infectious, rtol=1e-6
+            )
+    assert not graph.has_weights
+    for bad in (np.ones(59), np.full(60, -1.0), np.full(60, np.nan)):
+        with pytest.raises(ValueError, match="node factors"):
+            graph.with_node_factors(bad)
+
+
+def test_isolated_nodes_still_count_as_infectious():
+    """Without transmission left, isolation changes no count."""
+    graph = _graph(_contacts(100))
+    counts = []
+    for interventions in ([], [fs.Isolation(after=0.0)]):
+        model = _model(interventions=interventions)
+        sim = fs.Simulator(graph, model, device="cpu", seed=2).seed_infection(100)
+        counts.append(sim.run(until=30.0).counts)
+    np.testing.assert_array_equal(*counts)
+
+
+_KERNEL_SCRIPT = """
+import contextlib
+import numpy as np
+import torch
+import flashspread as fs
+from flashspread.engines import RenewalEngineFixedStep, RenewalEngineFixedStepFused
+from flashspread.engines import _fixed_step_batch as batch
+from tests.test_features import FEATURES, _model
+from tests.test_fixed_step import _contacts, _graph
+
+torch.cuda.device = contextlib.nullcontext  # the interpreter works on host tensors
+batch._LIST_PROGRAMS, batch._HUB, batch._ENTRIES_PER_CHECK = 2, 12, 1
+contacts = _contacts(70)
+for weighted in {weighted}:
+    graph = _graph(contacts if weighted else (contacts > 0).astype(float))
+    model = _model(**dict(FEATURES["{name}"]))
+    reference = RenewalEngineFixedStep(graph, model, seed=11)
+    kernels = RenewalEngineFixedStepFused(graph, model, device="cpu", seed=11, csr_strategy="degree")
+    for engine in (reference, kernels):
+        engine.seed_infection(6)
+        engine.simulate_until(8.0)
+        engine.simulate_until({until})
+    assert 6 < int(reference.count_by_state()[1:].sum())
+    for name in ("infected_at", "infectious_at", "recovered_at", "_threshold"):
+        first, second = getattr(reference, name), getattr(kernels, name)
+        second = kernels._by_number(second) if name == "_threshold" else second
+        assert torch.equal(first, second), name
+
+    runs = fs.Ensemble(graph, model, 3, device="cpu", seed=11).seed_infection(6)
+    one_by_one = runs.run({until}, 2.0, keep_infection_times=True)
+    runs._options = dict(runs._options, use_fused=True, use_cuda_graph=False, csr_strategy="degree")
+    runs._batch_width = lambda: 2
+    together = runs.run({until}, 2.0, keep_infection_times=True)
+    np.testing.assert_array_equal(together.infected_at, one_by_one.infected_at)
+    np.testing.assert_array_equal(together.counts, one_by_one.counts)
+    np.testing.assert_array_equal(one_by_one.infected_at[0], reference.infected_at.numpy())
+"""
+
+
+@requires_triton_interpreter
+@pytest.mark.parametrize("name", FEATURES)
+def test_kernels_give_the_bits_of_the_reference(name):
+    weighted, until = ("(True, False)", "16.3") if name == "everything" else ("(False,)", "15.0")
+    script = _KERNEL_SCRIPT.replace("{name}", name).replace("{until}", until)
+    result = subprocess.run(
+        [sys.executable, "-c", script.replace("{weighted}", weighted)],
+        cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, "TRITON_INTERPRET": "1"},
+        text=True,
+        capture_output=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("weighted", [True, False])
+@pytest.mark.parametrize("name", FEATURES)
+def test_a_gpu_gives_the_bits_of_a_cpu(name, weighted):
+    contacts = _contacts(2_000)
+    graph = _graph(contacts if weighted else (contacts > 0).astype(float))
+    model = _model(**FEATURES[name])
+    results = []
+    for device in ("cpu", "cuda"):
+        runs = fs.Ensemble(graph.to(device), model, 5, device=device, seed=11).seed_infection(20)
+        results.append(runs.run(until=60.0, keep_infection_times=True))
+        sim = fs.Simulator(graph.to(device), model, device=device, seed=11).reset(episode=3)
+        sim.seed_infection(20).run(until=60.0)
+        np.testing.assert_array_equal(
+            sim.engine.infected_at.cpu().numpy(), results[-1].infected_at[3]
+        )
+    np.testing.assert_array_equal(results[0].infected_at, results[1].infected_at)
+    np.testing.assert_array_equal(results[0].counts, results[1].counts)

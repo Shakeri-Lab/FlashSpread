@@ -60,6 +60,37 @@ def test_a_seed_keeps_its_meaning(seed, episode, uniform, latent, infectious, fi
     assert set(torch.nonzero(engine.state == 2).flatten().tolist()) == set(first_nodes[2:])
 
 
+@pytest.mark.parametrize(
+    ("seed", "episode", "expected"),
+    [
+        (0, 0, [["0x1.f40c29dbb0a59p-1", "0x1.502511342fb48p-4"],
+                ["0x1.ee3c52b35919cp-3", "0x1.976d4172020a5p-1"]]),
+        (2**64 - 1, 5, [["0x1.31db98229ba3dp-1", "0x1.441920a7ca96bp-1"],
+                        ["0x1.56a2fefd112c2p-2", "0x1.daa1fc67e6745p-1"]]),
+    ],
+)
+def test_who_takes_part_in_an_intervention_keeps_its_meaning(seed, episode, expected):
+    engine = _engine(seed=seed)
+    engine.reset(episode=episode)
+    drawn = [engine._policy_uniform(index)[[0, 999]].tolist() for index in (0, 1)]
+    assert [[value.hex() for value in row] for row in drawn] == expected
+
+
+@pytest.mark.parametrize(
+    ("law", "expected"),
+    [
+        (fs.Gamma(5.0, shape=3.0), [12.52767276763916, 5.175631046295166, 1.1080068349838257]),
+        (fs.Weibull(5.0, shape=2.0), [11.159012794494629, 5.4005961418151855, 0.9846556186676025]),
+        (fs.Exponential(4.0), [15.648092269897461, 3.665163040161133, 0.1218368262052536]),
+        (fs.Fixed(3.0), [3.0, 3.0, 3.0]),
+    ],
+    ids=str,
+)
+def test_holding_times_keep_their_meaning(law, expected):
+    uniform = torch.tensor([0.02, 0.4, 0.97], dtype=torch.float64)
+    assert law.draw(uniform).float().tolist() == pytest.approx(expected, rel=2e-7)
+
+
 @pytest.mark.parametrize("num_nodes", [1, 2, 3, 100, 1024, 1025])
 def test_random_nodes_are_a_permutation(num_nodes):
     order = random_nodes(3, num_nodes, 0, num_nodes, device="cpu")

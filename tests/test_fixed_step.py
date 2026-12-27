@@ -143,19 +143,19 @@ def test_dose_integrates_the_model_hazard(transmission):
             return ages
         fraction = (torch.arange(20_000, dtype=torch.float64) + 0.5) / 20_000
         hazard = lognormal_hazard_stable(
-            ages[:, None] * fraction, *map(float, (model._mu_ir, model._sig_ir))
+            ages[:, None] * fraction, model.infectious.mu, model.infectious.sigma
         )
         return ages * hazard.mean(1).nan_to_num()
 
     engine._infected_at.copy_(begin)
     engine._latent.zero_()
     engine._infectious.copy_((end - begin).nan_to_num())
-    dose = engine._emitted(engine._windows(), 10.0)
+    dose = engine._emitted(engine._windows(), engine._scale_time(10.0))
     torch.testing.assert_close(dose.double(), 0.25 * integral(ages), rtol=1e-4, atol=1e-6)
     # After a restart, only the dose put out since then counts.
     engine._origin = 3.0
     before = torch.minimum(torch.tensor(3.0), end).sub(begin).clamp_min(0.0).double()
-    dose = engine._emitted(engine._windows(), 10.0)
+    dose = engine._emitted(engine._windows(), engine._scale_time(10.0))
     expected = 0.25 * (integral(ages) - integral(before))
     torch.testing.assert_close(dose.double(), expected, rtol=1e-3, atol=1e-6)
 
@@ -196,20 +196,17 @@ def _assert_draws_follow_the_model(engine):
     """Whatever has just been drawn has the right law, given each node's past."""
     state, age = engine.state, engine.age
 
-    def survival(time, law):
-        return torch.special.ndtr((law[0] - torch.log(time.double())) / law[1])
-
     def given_age(event, law, nodes):
         total = age + event - engine.current_time
-        return (survival(total, law) / survival(age, law))[nodes]
+        return (law.survival(total.double()) / law.survival(age.double()))[nodes]
 
-    latent, infectious = engine._latent_law, engine._infectious_law
+    latent, infectious = engine.model.latent, engine.model.infectious
     # Nodes placed in I or R have no latent period of their own.
     drawn = state < 2
     for name, uniform in {
-        "latent": survival(engine._latent, latent)[state == 0],
+        "latent": latent.survival(engine._latent.double())[state == 0],
         "latent, given age": given_age(engine.infectious_at, latent, state == 1),
-        "infectious": survival(engine._infectious, infectious)[drawn],
+        "infectious": infectious.survival(engine._infectious.double())[drawn],
         "infectious, given age": given_age(engine.recovered_at, infectious, state == 2),
         "threshold": torch.exp(-engine._threshold.double() / DOSE_UNITS)[state == 0],
     }.items():
@@ -220,10 +217,20 @@ def _assert_draws_follow_the_model(engine):
         assert distance < 1.95 / len(uniform) ** 0.5, (name, distance)
 
 
-def test_draws_follow_the_model_at_the_start_and_during_a_run():
+@pytest.mark.parametrize(
+    "laws",
+    [
+        {},
+        dict(latent=fs.Gamma(mean=5.0, shape=3.0), infectious=fs.Exponential(7.0)),
+        dict(latent=fs.Weibull(mean=5.0, shape=2.0),
+             infectious=fs.Empirical(np.random.default_rng(0).gamma(4.0, 2.0, 300))),
+    ],
+    ids=["log-normal", "gamma and exponential", "Weibull and observed"],
+)
+def test_draws_follow_the_model_at_the_start_and_during_a_run(laws):
     n = 30_000
     graph = fs.regular_graph(n, degree=4, algorithm="circulant", device="cpu")
-    engine = RenewalEngineFixedStep(graph, _model(), seed=2)
+    engine = RenewalEngineFixedStep(graph, fs.SEIRModel(beta=0.25, **laws), seed=2)
     engine.set_initial_state(torch.arange(n) % 3, torch.linspace(0.0, 12.0, n))
     _assert_draws_follow_the_model(engine)
     # By now, nodes with a low threshold or a short holding time have moved on. A redraw
@@ -679,7 +686,8 @@ def test_auto_takes_fixed_steps_for_the_built_in_seir_model_only():
 
     graph = _graph(_contacts(50))
     assert type(fs.Simulator(graph, _model(), device="cpu").engine) is RenewalEngineFixedStep
-    legacy = fs.Simulator(graph, _model(), device="cpu", epsilon=0.03)
+    with pytest.warns(DeprecationWarning):
+        legacy = fs.Simulator(graph, _model(), device="cpu", epsilon=0.03)
     assert type(legacy.engine) is RenewalEngine
     # The legacy factories only know adaptive steps.
     resolved = EngineConfig().resolve(torch.device("cpu"), markovian=False, model=_model())

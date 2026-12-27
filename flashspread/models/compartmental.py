@@ -20,6 +20,13 @@ from typing import Optional
 
 from ..utils import validate_fp32_control
 from .hazards import lognormal_hazard_stable
+from .holding_times import HoldingTime, LogNormal
+from .policies import Isolation, Schedule, Vaccination
+
+NEEDS_FIXED_STEPS = (
+    "schedules, holding times that are not log-normal, and interventions need fixed steps, and "
+    "with them the exact, unmodified built-in SEIRModel and no setting for adaptive steps"
+)
 
 
 class SISModel:
@@ -243,18 +250,51 @@ class SEIRModel:
         mean_ir: float = 3.9,
         median_ir: float = 1.5,
         transmission_mode: str = "constant",
+        *,
+        latent: HoldingTime | None = None,
+        infectious: HoldingTime | None = None,
+        interventions: tuple = (),
     ):
         """
-        Initialize SEIR model with log-normal transitions.
+        Initialize SEIR model with log-normal transitions, or others.
+
+        Schedules, other holding times than log-normal ones, and interventions
+        need fixed steps, which are the default.
 
         Args:
-            beta: Infection rate per infected neighbor.
+            beta: Infection rate per infected neighbor, a number or a
+                :class:`~flashspread.Schedule` over time.
             mean_ei: Mean incubation period (E->I).
             median_ei: Median incubation period.
             mean_ir: Mean infectious period (I->R).
             median_ir: Median infectious period.
+            latent: Law of the incubation period, for example
+                ``Gamma(mean=5, shape=3)``. It replaces ``mean_ei`` and ``median_ei``.
+            infectious: Law of the infectious period, in place of ``mean_ir`` and
+                ``median_ir``.
+            interventions: :class:`~flashspread.Vaccination` and
+                :class:`~flashspread.Isolation` objects.
         """
-        self.beta = validate_fp32_control("beta", beta, nonnegative=True)
+        for name, law in (("latent", latent), ("infectious", infectious)):
+            if law is not None and not isinstance(law, HoldingTime):
+                raise TypeError(f"{name} must be a holding time such as Gamma(mean=5, shape=3)")
+        if isinstance(latent, LogNormal):
+            mean_ei, median_ei, latent = latent.mean, latent.median, None
+        if isinstance(infectious, LogNormal):
+            mean_ir, median_ir, infectious = infectious.mean, infectious.median, None
+        self._other_latent, self._other_infectious = latent, infectious
+        self.interventions = tuple(interventions)
+        for policy in self.interventions:
+            if not isinstance(policy, (Vaccination, Isolation)):
+                raise TypeError(f"unknown intervention: {policy!r}")
+        if sum(isinstance(policy, Isolation) for policy in self.interventions) > 1:
+            raise ValueError("a model can have one Isolation only")
+
+        if isinstance(beta, Schedule):
+            validate_fp32_control("beta", beta.largest, nonnegative=True)
+            self.beta = beta
+        else:
+            self.beta = validate_fp32_control("beta", beta, nonnegative=True)
         self.mean_ei = validate_fp32_control(
             "mean_ei", mean_ei, positive=True
         )
@@ -324,8 +364,30 @@ class SEIRModel:
         self._mu_ir = None
         self._sig_ir = None
 
+    @property
+    def latent(self) -> HoldingTime:
+        """Law of the time between infection and infectiousness."""
+        return self._other_latent or LogNormal(self.mean_ei, self.median_ei)
+
+    @property
+    def infectious(self) -> HoldingTime:
+        """Law of the infectious period."""
+        return self._other_infectious or LogNormal(self.mean_ir, self.median_ir)
+
+    @property
+    def needs_fixed_steps(self) -> bool:
+        """Whether the model has features that adaptive steps do not have."""
+        return bool(
+            isinstance(self.beta, Schedule)
+            or self._other_latent
+            or self._other_infectious
+            or self.interventions
+        )
+
     def prepare(self, device: torch.device) -> None:
-        """Prepare model parameters on device."""
+        """Prepare model parameters on device, for adaptive steps."""
+        if self.needs_fixed_steps:
+            raise TypeError(NEEDS_FIXED_STEPS)
         dtype = torch.float32
         self._beta_t = torch.tensor(self.beta, device=device, dtype=dtype)
 

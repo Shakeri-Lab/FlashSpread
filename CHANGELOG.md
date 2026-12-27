@@ -2,6 +2,17 @@
 
 Seeded results change only in major versions, and every such change is listed here.
 
+## 2.1.0 (not released yet)
+
+New features of the SEIR model with fixed steps. No result of 2.0 changes.
+
+- `SEIRModel(beta=Schedule(...))`: a transmission rate that changes over time, also repeatedly,
+  such as on weekends. Schedules can be multiplied.
+- `SEIRModel(latent=..., infectious=...)`: `Gamma`, `Weibull`, `Exponential`, `Fixed`, `Empirical`,
+  and `LogNormal` holding times.
+- `SEIRModel(interventions=[...])`: `Vaccination`, leaky or all-or-nothing, and `Isolation`.
+- `graph.with_node_factors(susceptibility, infectiousness)`.
+
 ## 2.0.0 (not released yet)
 
 Version 1.0 was never released as a package. Its results can be repeated from the tag

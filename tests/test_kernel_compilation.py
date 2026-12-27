@@ -18,8 +18,8 @@ from flashspread.core import flash_markovian as markovian  # noqa: E402
 POINTERS = {
     "*fp32": "latent infectious infected_at origin window weight times "
              "influence rates total_rate max_rate leap weights "
-             "input_sum input_max output_sum output_max",
-    "*fp64": "laws ndtri_table elapsed",
+             "input_sum input_max output_sum output_max schedule isolated",
+    "*fp64": "laws latent_table infectious_table ndtri_table elapsed",
     "*i64": "key order_key rng_seed step_id event_count",
     "*i32": "threshold step counter row source list reached numbers places "
             "state infected input_infected output_infected row_ptr col_ind",
@@ -27,27 +27,32 @@ POINTERS = {
 TYPES = {f"{name}_ptr": kind for kind, names in POINTERS.items() for name in names.split()}
 TYPES.update(dict.fromkeys(
     "time_step beta mu sigma rate_unit rate_scale recovery_rate events_per_step "
-    "events_per_infected probability_scale tau_min tau_max".split(), "fp32"
+    "events_per_infected probability_scale tau_min tau_max until isolation_start".split(), "fp32"
 ))
 
 
 def _variants():
     for reordered in (False, True):
         constants = dict(REORDERED=reordered, BLOCK_SIZE=1024)
-        yield f"draw, {reordered}", kernels._fixed_step_draw_kernel, constants, True
         yield f"seed, {reordered}", kernels._fixed_step_seed_kernel, constants, False
+        constants = dict(constants, LATENT_TABLE=reordered, INFECTIOUS_TABLE=reordered)
+        yield f"draw, {reordered}", kernels._fixed_step_draw_kernel, constants, True
     yield "count", kernels._fixed_step_count_kernel, dict(NODES=128, RUNS=1, TIMES=128), False
     yield "count, 8 runs", kernels._fixed_step_count_kernel, dict(NODES=16, RUNS=8, TIMES=32), False
-    for weights, age in itertools.product((False, True), repeat=2):
-        mode = dict(HAS_WEIGHTS=weights, AGE_DEPENDENT=age)
+    modes = [(False, False, 0), (True, False, 0), (False, True, 0), (True, True, 0),
+             (False, False, 3), (True, False, 14)]
+    for weights, age, depth in modes:
+        mode = dict(HAS_WEIGHTS=weights, AGE_DEPENDENT=age, DEPTH=depth)
         name = f"{'weights' if weights else 'unit weights'}{', age-dependent' if age else ''}"
+        name += f", depth {depth}" if depth else ""
         for end in (False, True):
-            constants = dict(mode, IN_THE_END=end, BLOCK_SIZE=1024)
+            constants = dict(mode, UNTIL=end, ISOLATION=depth > 0, BLOCK_SIZE=1024)
             yield f"commit, {name}, {end}", kernels._fixed_step_commit_kernel, constants, False
         shapes = ((128, 1, 1), (1, 512, 1), (32, 1, 32), (1, 16, 32))
-        if weights or age:
+        if weights or age or depth:
             shapes = shapes[::3]
-        for then, (nodes, edges, runs) in itertools.product(("solve", "list", "count"), shapes):
+        actions = ("solve", "list", "count", "remain")
+        for then, (nodes, edges, runs) in itertools.product(actions, shapes):
             shape = dict(NODES=nodes, EDGES=edges, RUNS=runs)
             yield (f"screen, {name}, {then}, {nodes}x{edges}x{runs}",
                    kernels._fixed_step_screen_kernel, dict(mode, THEN=then, **shape), False)

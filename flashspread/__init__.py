@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import importlib
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 __author__ = "Heman Shakeri"
 __email__ = "hs9hd@virginia.edu"
 
@@ -52,6 +52,15 @@ _LAZY_EXPORTS = {
     "SISModel": ("flashspread.models", "SISModel"),
     "SIRModel": ("flashspread.models", "SIRModel"),
     "SEIRModel": ("flashspread.models", "SEIRModel"),
+    "LogNormal": ("flashspread.models.holding_times", "LogNormal"),
+    "Gamma": ("flashspread.models.holding_times", "Gamma"),
+    "Weibull": ("flashspread.models.holding_times", "Weibull"),
+    "Exponential": ("flashspread.models.holding_times", "Exponential"),
+    "Fixed": ("flashspread.models.holding_times", "Fixed"),
+    "Empirical": ("flashspread.models.holding_times", "Empirical"),
+    "Schedule": ("flashspread.models.policies", "Schedule"),
+    "Vaccination": ("flashspread.models.policies", "Vaccination"),
+    "Isolation": ("flashspread.models.policies", "Isolation"),
     "check_env": ("flashspread.utils", "check_env"),
     "resolve_device": ("flashspread.utils", "resolve_device"),
     "seed_everything": ("flashspread.utils", "seed_everything"),
@@ -126,6 +135,17 @@ __all__ = [
     "SISModel",
     "SIRModel",
     "SEIRModel",
+    # Holding times
+    "LogNormal",
+    "Gamma",
+    "Weibull",
+    "Exponential",
+    "Fixed",
+    "Empirical",
+    # What changes during an epidemic
+    "Schedule",
+    "Vaccination",
+    "Isolation",
     # Environment / utilities
     "check_env",
     "resolve_device",

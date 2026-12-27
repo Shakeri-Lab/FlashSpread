@@ -120,6 +120,15 @@ rule. The README and `results/gpu_review_check/` have the accuracy and timings b
   order of numbers. The traversal must never change a result.
 - The commit kernel finishes before the screen kernel starts, and no program reads what
   another program of the same launch writes.
+- `Transmission` holds the integral of `beta` over time. For a schedule it is a table, and
+  the kernels' `_transmission` must do the same single operations. A constant `beta` keeps the
+  code path, and the bits, of version 2.0.
+- Every holding-time law is a table of the logarithm of time over normal deviates, except the
+  log-normal one. Interventions use a node's random numbers from the fourth on, one per
+  intervention, in the order of `model.interventions`.
+- A vaccination restarts the steps at its time (`_vaccinate`, `FixedStepBatch.vaccinate`).
+- Only fixed steps have these features. `SEIRModel.prepare`, which every adaptive engine calls,
+  raises if the model has any.
 - The Triton interpreter accepts code that the compiler rejects.
   `tests/test_kernel_compilation.py` compiles every kernel without a GPU; add new variants.
 - `EngineConfig` never ignores an adaptive-only setting: it selects adaptive steps with
@@ -346,8 +355,9 @@ flashspread/
 │   ├── renewal_fused.py        # fused scalar CUDA execution
 │   ├── renewal_fixed_step.py   # fixed-step SEIR, PyTorch and CUDA
 │   ├── _fixed_step_batch.py    # its GPU arrays, launches, and CUDA Graphs
+│   ├── _transmission.py        # the transmission rate over time and its integral
 │   └── ensemble.py             # reference/tiled shared-graph ensembles
-├── models/                     # SIS, SIR, SEIR, and hazard functions
+├── models/                     # SIS, SIR, SEIR, holding times, schedules, interventions
 └── core/
     ├── graph.py                # canonical GraphCSR
     ├── flash_neighbor.py       # CSR influence kernels

@@ -349,6 +349,12 @@ class EngineConfig:
 
     def _takes_fixed_steps(self, model, *, markovian: bool) -> bool:
         supported = not markovian and supports_fused_renewal(model)
+        if supported and model.needs_fixed_steps and (
+            self.stepping == "adaptive" or self._adaptive_settings
+        ):
+            from .models.compartmental import NEEDS_FIXED_STEPS
+
+            raise TypeError(NEEDS_FIXED_STEPS)
         if self._requires_fixed_steps:
             if not supported:
                 raise TypeError(

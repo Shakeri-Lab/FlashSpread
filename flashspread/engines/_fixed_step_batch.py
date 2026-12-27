@@ -10,6 +10,9 @@ import torch
 from ..core.graph import GraphCSR
 from ..core.host_rng import feistel_widths
 from ..core.optimizations import apply_permutation_to_graph
+from ..models.holding_times import HoldingTime, LogNormal
+from ..models.policies import Isolation, Vaccination
+from ._transmission import Transmission
 
 # Entries per program: in kernels that work node by node, and in the solve kernel.
 _BLOCK = 1024
@@ -33,11 +36,11 @@ _ENTRIES_PER_CHECK = 1 << 19
 
 @dataclass(frozen=True)
 class Process:
-    """The numbers that describe an SEIR process to the kernels, all exact in fp32."""
+    """What describes an SEIR process to the kernels. All numbers are exact in fp32."""
 
-    beta: float
-    latent_law: tuple[float, float]
-    infectious_law: tuple[float, float]
+    transmission: Transmission
+    laws: tuple[HoldingTime, HoldingTime]
+    isolation: tuple[int, Isolation] | None
     age_dependent: bool
     time_step: float
     rate_unit: float
@@ -46,9 +49,9 @@ class Process:
     def of(cls, engine) -> "Process":
         """The process that a :class:`RenewalEngineFixedStep` simulates."""
         return cls(
-            beta=engine._beta,
-            latent_law=engine._latent_law,
-            infectious_law=engine._infectious_law,
+            transmission=engine._transmission,
+            laws=engine._laws,
+            isolation=engine._isolation,
             age_dependent=engine._age_dependent,
             time_step=engine._length,
             rate_unit=engine._rate_unit,
@@ -104,8 +107,20 @@ class FixedStepBatch:
         self._counter = torch.zeros(2, device=self.device, dtype=torch.int32)
         self._step = torch.zeros(1, device=self.device, dtype=torch.int32)
         self._origin = torch.zeros(1, device=self.device, dtype=torch.float32)
-        laws = [*process.latent_law, *process.infectious_law]
+        self.isolated = entries() if process.isolation else None
+
+        # Log-normal holding times have a formula, and all others a table.
+        self._law_is_table = [not isinstance(law, LogNormal) for law in process.laws]
+        laws = [
+            number
+            for law, table in zip(process.laws, self._law_is_table)
+            for number in ((0.0, 1.0) if table else (law.mu, law.sigma))
+        ]
         self._laws = torch.tensor(laws, device=self.device, dtype=torch.float64)
+        self._law_tables = [
+            law.table.reshape(-1).to(self.device) if table else self._laws
+            for law, table in zip(process.laws, self._law_is_table)
+        ]
         self._ndtri_table = torch.tensor(
             kernels.NDTRI_TABLE, device=self.device, dtype=torch.float64
         )
@@ -160,6 +175,10 @@ class FixedStepBatch:
                 origin_ptr=self._origin,
                 key_ptr=torch.tensor(keys, device=self.device, dtype=torch.int64),
                 laws_ptr=self._laws,
+                latent_table_ptr=self._law_tables[0],
+                infectious_table_ptr=self._law_tables[1],
+                LATENT_TABLE=self._law_is_table[0],
+                INFECTIOUS_TABLE=self._law_is_table[1],
                 ndtri_table_ptr=self._ndtri_table,
                 numbers_ptr=self._dose if self.numbers is None else self.numbers,
                 num_entries=self.num_entries,
@@ -170,6 +189,37 @@ class FixedStepBatch:
             )
         self._clock = (0, 0.0)
         self.is_over = False
+
+    def draw_isolation(self, keys) -> None:
+        """Decide which nodes of each run isolate."""
+        if self.process.isolation:
+            index, policy = self.process.isolation
+            columns = self.isolated.view(self.num_nodes, self.num_runs)
+            for part, uniform in self._policy_uniforms(keys, index):
+                columns[:, part] = torch.where(uniform < policy.share, policy.after, math.inf).to(
+                    columns.dtype
+                )
+
+    def _policy_uniforms(self, keys, index: int):
+        """A few runs at a time and, for each of their nodes, what decides on taking part."""
+        from .renewal_fixed_step import policy_uniform
+
+        numbers = self._node_numbers()[:, None]
+        keys = torch.tensor(keys, device=self.device, dtype=torch.int64)
+        for part in self._parts_of_runs():
+            yield part, policy_uniform(numbers, keys[None, part], index)
+
+    def _node_numbers(self) -> torch.Tensor:
+        if self.numbers is None:
+            return torch.arange(self.num_nodes, device=self.device)
+        return self.numbers.to(torch.int64)
+
+    def _parts_of_runs(self) -> list[slice]:
+        """A few runs at a time, because draws need much more room than their results."""
+        return [
+            slice(first, min(first + _TILED_RUNS, self.num_runs))
+            for first in range(0, self.num_runs, _TILED_RUNS)
+        ]
 
     def seed(self, order_keys, first: int, count: int, state: int) -> None:
         """Move ``count`` nodes of every run into ``state`` at time zero."""
@@ -202,21 +252,16 @@ class FixedStepBatch:
         """Start every run from this compartment, and time spent in it, of each node."""
         from .renewal_fixed_step import draw_open_times, initial_times, uniform_draws
 
-        laws = self.process.latent_law, self.process.infectious_law
-        numbers = self.numbers
-        if numbers is None:
-            numbers = torch.arange(self.num_nodes, device=self.device)
+        numbers = self._node_numbers()
         known = [times[:, None] for times in initial_times(state[numbers], age[numbers], 0.0)]
         keys = torch.tensor(keys, device=self.device, dtype=torch.int64)
         columns = [
             values.view(self.num_nodes, self.num_runs)
             for values in (self.infected_at, self.threshold, self.latent, self.infectious)
         ]
-        # A few runs at a time, because the draws need much more room than their results.
-        for runs in torch.arange(self.num_runs).split(_TILED_RUNS):
-            part = slice(int(runs[0]), int(runs[-1]) + 1)
-            uniforms = uniform_draws(numbers.to(torch.int64)[:, None], keys[None, part])
-            drawn = known[0], *draw_open_times(uniforms, *known, 0.0, laws)
+        for part in self._parts_of_runs():
+            uniforms = uniform_draws(numbers[:, None], keys[None, part])
+            drawn = known[0], *draw_open_times(uniforms, *known, 0.0, self.process.laws)
             for column, values in zip(columns, drawn):
                 column[:, part] = values
         self.is_over = False
@@ -228,6 +273,31 @@ class FixedStepBatch:
             self._origin.fill_(origin)
             self._clock = (0, origin)
         self.is_over = False
+
+    # ---- changes during a run ----------------------------------------------
+    def vaccinate(self, index: int, policy: Vaccination, now: float, keys, chosen) -> None:
+        """Vaccinate nodes of every run at time ``now``, and count steps from then on."""
+        from .renewal_fixed_step import vaccinated_thresholds
+
+        self.infected_at.masked_fill_(self.infected_at > now, math.inf)
+        self.keep_remaining_thresholds(
+            now if self.process.age_dependent else self.process.transmission.integral(now)
+        )
+        columns = self.threshold.view(self.num_nodes, self.num_runs)
+        chosen = None if chosen is None else chosen[:, None]
+        for part, uniform in self._policy_uniforms(keys, index):
+            columns[:, part] = vaccinated_thresholds(columns[:, part], uniform, policy, chosen)
+        self.restart(now)
+
+    def keep_remaining_thresholds(self, until: float) -> None:
+        """Subtract from every threshold the dose received by a time in units of the windows.
+
+        Infections after that time must have been withdrawn. Steps must restart afterwards.
+        """
+        self._step.zero_()  # so that all windows are worked out again
+        self._clock = (-1, self._clock[1])
+        with torch.cuda.device(self.device):
+            self._launch_step(0, then="remain", until=until)
 
     # ---- stepping ----------------------------------------------------------
     def compute(self, last: int) -> None:
@@ -255,21 +325,28 @@ class FixedStepBatch:
         """Whether the present infections, left to run their course, would cause another one."""
         if bool(self._counter.any()):
             return True
-        self._launch_step(0, in_the_end=True)
+        self._launch_step(0, then="count", until=torch.finfo(torch.float32).max)
         return bool(self._counter[0])
 
-    def _launch_step(self, offset: int, in_the_end: bool = False) -> None:
-        """Launch the step ``offset`` steps ahead, or only see who would still be infected."""
+    def _launch_step(self, offset: int, then: str | None = None, until: float = 0.0) -> None:
+        """Launch the step ``offset`` steps ahead.
+
+        With ``then``, do only that with the doses received ``until`` a time.
+        """
         process, graph, kernels = self.process, self.graph, self._kernels
+        transmission, law = process.transmission, process.laws[1]
+        hazard = (law.mu, law.sigma) if process.age_dependent else (0.0, 1.0)
         clock = dict(
             counter_ptr=self._counter,
             step_ptr=self._step,
             origin_ptr=self._origin,
             step_offset=offset,
             time_step=process.time_step,
-            beta=process.beta,
-            mu=process.infectious_law[0],
-            sigma=process.infectious_law[1],
+            beta=transmission.beta,
+            mu=hazard[0],
+            sigma=hazard[1],
+            schedule_ptr=transmission.table,
+            DEPTH=transmission.depth,
             HAS_WEIGHTS=graph.has_weights,
             AGE_DEPENDENT=process.age_dependent,
         )
@@ -279,10 +356,14 @@ class FixedStepBatch:
             infected_at_ptr=self.infected_at,
             latent_ptr=self.latent,
             infectious_ptr=self.infectious,
+            isolated_ptr=self.isolated if process.isolation else self.latent,
+            isolation_start=process.isolation[1].start if process.isolation else 0.0,
+            ISOLATION=process.isolation is not None,
             window_ptr=self._window,
             dose_ptr=self._dose,
             num_entries=self.num_entries,
-            IN_THE_END=in_the_end,
+            until=until,
+            UNTIL=then is not None,
             BLOCK_SIZE=_BLOCK,
             **clock,
         )
@@ -302,22 +383,20 @@ class FixedStepBatch:
         cdiv = kernels.triton.cdiv
         for first_node, num_nodes, nodes, lanes, runs in self._tiles:
             # A hub on the list would keep all nodes of its block waiting.
-            then = "list" if self._listed and nodes > 1 else "solve"
-            if in_the_end:
-                then = "count"
+            solve = "list" if self._listed and nodes > 1 else "solve"
             self._launch(
                 kernels._fixed_step_screen_kernel,
                 (cdiv(num_nodes, nodes), cdiv(self.num_runs, runs)),
                 dose_ptr=self._dose,
                 first_node=first_node,
                 num_nodes=num_nodes,
-                THEN=then,
+                THEN=then or solve,
                 NODES=nodes,
                 EDGES=lanes,
                 RUNS=runs,
                 **edges,
             )
-        if self._listed and not in_the_end:
+        if self._listed and not then:
             self._launch(
                 kernels._fixed_step_solve_kernel,
                 (min(cdiv(self.num_entries, _LIST_BLOCK), _LIST_PROGRAMS),),

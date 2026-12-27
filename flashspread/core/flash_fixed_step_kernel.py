@@ -16,6 +16,11 @@ Every step launches the next two, and large problems the third:
   or puts the nodes on a list.
 - ``_fixed_step_solve_kernel`` works through that list.
 
+If the transmission rate changes over time, windows and doses are values of its running
+integral. The kernels look them up in a table of ``3 * 2**DEPTH`` fp32 numbers: when each segment
+of the schedule starts, its rate, and the integral up to its start. ``DEPTH`` is zero for a
+constant rate.
+
 ``_fixed_step_count_kernel`` counts the nodes past each transition at any number of times.
 
 No program reads what another program of the same launch writes, so the order in which
@@ -36,12 +41,15 @@ except Exception:  # pragma: no cover - depends on the optional GPU stack
 
 from .flash_renewal_kernel import _erfcx_approx, _lognormal_hazard_triton
 from .host_rng import FEISTEL_HALF_ROUNDS
+from ..models.holding_times import CELLS_PER_UNIT, NUM_CELLS, TABLE_END
 
 #: Integer steps per unit of dose, and the most that one edge can count for.
 DOSE_UNITS = 2.0**22
 MAX_DOSE = 256.0
 #: Rounds of Newton's method and bisection, more than any solution takes.
 MAX_ROUNDS = 24
+#: Threshold of nodes that cannot be infected.
+NEVER = 2**31 - 1
 
 _E2 = 0.13533528323661269189  # exp(-2)
 
@@ -80,6 +88,10 @@ if _HAS_TRITON:
     _DOSE_UNIT = tl.constexpr(1.0 / DOSE_UNITS)
     _MAX_DOSE = tl.constexpr(MAX_DOSE)
     _MAX_ROUNDS = tl.constexpr(MAX_ROUNDS)
+    _NEVER = tl.constexpr(NEVER)
+    _TABLE_END = tl.constexpr(TABLE_END)
+    _CELLS_PER_UNIT = tl.constexpr(CELLS_PER_UNIT)
+    _LAST_CELL = tl.constexpr(NUM_CELLS - 1)
     _FP32_MAX = tl.constexpr(3.4028234663852886e38)
 
     # The random numbers are those of ``host_rng``: every device draws the same ones.
@@ -123,6 +135,20 @@ if _HAS_TRITON:
         return tl.where(y > tl.load(table + 2), middle, tl.where(upper, tail, -tail))
 
     @triton.jit
+    def _holding_time(normal, law_ptr, table_ptr, TABLE: tl.constexpr):
+        """Holding times that belong to these normal deviates; see ``models.holding_times``."""
+        if TABLE:
+            place = (normal + _TABLE_END) * _CELLS_PER_UNIT
+            cell = tl.minimum(tl.maximum(tl.floor(place), 0.0), _LAST_CELL)
+            rest = tl.minimum(tl.maximum(place - cell, 0.0), 1.0)
+            table_ptr += cell.to(tl.int32) * 4
+            logarithm = tl.load(table_ptr + 3) * rest + tl.load(table_ptr + 2)
+            logarithm = (logarithm * rest + tl.load(table_ptr + 1)) * rest + tl.load(table_ptr)
+        else:
+            logarithm = tl.load(law_ptr) - tl.load(law_ptr + 1) * normal
+        return tl.exp(logarithm).to(tl.float32)
+
+    @triton.jit
     def _fixed_step_draw_kernel(
         threshold_ptr,
         latent_ptr,
@@ -132,10 +158,14 @@ if _HAS_TRITON:
         origin_ptr,
         key_ptr,
         laws_ptr,
+        latent_table_ptr,
+        infectious_table_ptr,
         ndtri_table_ptr,
         numbers_ptr,
         num_entries,
         num_runs,
+        LATENT_TABLE: tl.constexpr,
+        INFECTIOUS_TABLE: tl.constexpr,
         REORDERED: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
@@ -157,12 +187,14 @@ if _HAS_TRITON:
         tl.store(threshold_ptr + entry, threshold.to(tl.int32), mask=mask)
         word += step
         normal = _ndtri(_uniform(word), ndtri_table_ptr)
-        latent = tl.exp(tl.load(laws_ptr) - tl.load(laws_ptr + 1) * normal)
-        tl.store(latent_ptr + entry, latent.to(tl.float32), mask=mask)
+        latent = _holding_time(normal, laws_ptr, latent_table_ptr, LATENT_TABLE)
+        tl.store(latent_ptr + entry, latent, mask=mask)
         word += step
         normal = _ndtri(_uniform(word), ndtri_table_ptr)
-        infectious = tl.exp(tl.load(laws_ptr + 2) - tl.load(laws_ptr + 3) * normal)
-        tl.store(infectious_ptr + entry, infectious.to(tl.float32), mask=mask)
+        infectious = _holding_time(
+            normal, laws_ptr + 2, infectious_table_ptr, INFECTIOUS_TABLE
+        )
+        tl.store(infectious_ptr + entry, infectious, mask=mask)
         tl.store(infected_at_ptr + entry, float("inf"), mask=mask)
         if tl.program_id(0) == 0:
             tl.store(step_ptr, 0)
@@ -232,6 +264,25 @@ if _HAS_TRITON:
         return origin + step.to(tl.float32) * time_step
 
     @triton.jit
+    def _transmission(when, beta, schedule_ptr, DEPTH: tl.constexpr):
+        """Integral of the transmission rate up to ``when``, and the rate just before it."""
+        if DEPTH == 0:
+            total = beta * when
+            rate = tl.zeros(when.shape, dtype=tl.float32) + beta
+        else:
+            size: tl.constexpr = 1 << DEPTH
+            segment = tl.zeros(when.shape, dtype=tl.int32)
+            half = size // 2
+            for _ in range(DEPTH):  # the last segment that starts before
+                starts = tl.load(schedule_ptr + segment + half)
+                segment = tl.where(starts < when, segment + half, segment)
+                half = half // 2
+            rate = tl.load(schedule_ptr + size + segment)
+            total = tl.load(schedule_ptr + 2 * size + segment)
+            total = total + rate * (when - tl.load(schedule_ptr + segment))
+        return total, rate
+
+    @triton.jit
     def _to_units(dose):
         """Round doses to integers."""
         dose = tl.minimum(tl.maximum(dose, 0.0), _MAX_DOSE)
@@ -261,23 +312,32 @@ if _HAS_TRITON:
         infected_at_ptr,
         latent_ptr,
         infectious_ptr,
+        isolated_ptr,
         window_ptr,
         dose_ptr,
         counter_ptr,
         step_ptr,
         origin_ptr,
+        schedule_ptr,
         step_offset,
         time_step,
         beta,
         mu,
         sigma,
+        until,
+        isolation_start,
         num_entries,
         HAS_WEIGHTS: tl.constexpr,
         AGE_DEPENDENT: tl.constexpr,
-        IN_THE_END: tl.constexpr,
+        DEPTH: tl.constexpr,
+        ISOLATION: tl.constexpr,
+        UNTIL: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
-        """When each source is infectious, and its dose by the end of the step or in the end.
+        """When each source is infectious, and its dose by the end of the step.
+
+        With ``UNTIL``, the dose is that up to ``until`` instead, an integral of the
+        transmission rate or, for age-dependent transmission, a time.
 
         A source whose dose before the step has changed is marked: its dose is stored with
         inverted bits as an integer, or with a minus sign as a floating-point number.
@@ -296,6 +356,9 @@ if _HAS_TRITON:
         known = mask & recent & (infected_at < float("inf"))
         begin = infected_at + tl.load(latent_ptr + entry, mask=known, other=0.0)
         end = begin + tl.load(infectious_ptr + entry, mask=known, other=0.0)
+        if ISOLATION:
+            isolated = begin + tl.load(isolated_ptr + entry, mask=known, other=0.0)
+            end = tl.minimum(end, tl.maximum(isolated, isolation_start))
         size: tl.constexpr = 3 if AGE_DEPENDENT else 2
         window_ptr += entry * size
         old_begin = tl.load(window_ptr, mask=mask, other=float("inf"))
@@ -309,18 +372,19 @@ if _HAS_TRITON:
             already = tl.where(recent, already, old)
             tl.store(window_ptr + 2, already, mask=mask & recent)
         else:
-            begin = beta * tl.maximum(begin, origin)
-            end = beta * tl.maximum(end, origin)
-            start = beta * start
-            when = beta * when
+            all_entries = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+            begin, _ = _transmission(tl.maximum(begin, origin), beta, schedule_ptr, DEPTH)
+            end, _ = _transmission(tl.maximum(end, origin), beta, schedule_ptr, DEPTH)
+            start, _ = _transmission(all_entries + start, beta, schedule_ptr, DEPTH)
+            when, _ = _transmission(all_entries + when, beta, schedule_ptr, DEPTH)
         begin = tl.where(recent, tl.where(known, begin, float("inf")), old_begin)
         end = tl.where(recent, tl.where(known, end, float("inf")), old_end)
         moved = mask & ((begin != old_begin) | (end != old_end))
         tl.store(window_ptr, begin, mask=moved)
         tl.store(window_ptr + 1, end, mask=moved)
 
-        if IN_THE_END:
-            when = tl.zeros([BLOCK_SIZE], dtype=tl.float32) + _FP32_MAX
+        if UNTIL:
+            when = tl.zeros([BLOCK_SIZE], dtype=tl.float32) + until
         dose = _emitted(begin, end, already, when, beta, mu, sigma, AGE_DEPENDENT)
         marked = (begin != old_begin) & (tl.minimum(begin, old_begin) < start)
         if HAS_WEIGHTS:
@@ -368,6 +432,8 @@ if _HAS_TRITON:
     @triton.jit
     def _received(
         moment,
+        scaled,
+        present,
         weight,
         begin,
         end,
@@ -379,16 +445,16 @@ if _HAS_TRITON:
         HAS_WEIGHTS: tl.constexpr,
         AGE_DEPENDENT: tl.constexpr,
     ):
-        """Dose received from these sources by ``moment``, and the rate just before it."""
+        """Dose received from these sources by ``moment``, and the rate just before it.
+
+        ``scaled`` and ``present`` are what :func:`_transmission` gives for ``moment``.
+        """
         when = moment[:, None, :]
-        dose = _emitted(
-            begin, end, already, when if AGE_DEPENDENT else beta * when, beta, mu, sigma,
-            AGE_DEPENDENT,
-        )
-        scaled = when if AGE_DEPENDENT else beta * when
+        scaled = when if AGE_DEPENDENT else scaled[:, None, :]
+        dose = _emitted(begin, end, already, scaled, beta, mu, sigma, AGE_DEPENDENT)
         acting = (begin < scaled) & (end >= scaled)
         if HAS_WEIGHTS or AGE_DEPENDENT:
-            rate = tl.zeros(begin.shape, dtype=tl.float32) + beta
+            rate = present[:, None, :]
             if AGE_DEPENDENT:
                 rate = beta * _lognormal_hazard_triton(when - begin, mu, sigma)
             if HAS_WEIGHTS:
@@ -414,6 +480,7 @@ if _HAS_TRITON:
         source_ptr,
         weight_ptr,
         window_ptr,
+        schedule_ptr,
         time_step,
         beta,
         mu,
@@ -422,6 +489,7 @@ if _HAS_TRITON:
         rate_scale,
         HAS_WEIGHTS: tl.constexpr,
         AGE_DEPENDENT: tl.constexpr,
+        DEPTH: tl.constexpr,
         NODES: tl.constexpr,
         EDGES: tl.constexpr,
         RUNS: tl.constexpr,
@@ -446,9 +514,10 @@ if _HAS_TRITON:
         rounds = 0
         busy = tl.max(wanted.to(tl.int32), axis=0)
         while (busy > 0) & (rounds < _MAX_ROUNDS):
+            scaled, present = _transmission(moment, beta, schedule_ptr, DEPTH)
             received, count = _received(
-                moment, weight, begin, end, already, beta, mu, sigma, rate_scale,
-                HAS_WEIGHTS, AGE_DEPENDENT,
+                moment, scaled, present, weight, begin, end, already, beta, mu, sigma,
+                rate_scale, HAS_WEIGHTS, AGE_DEPENDENT,
             )
             position = first + EDGES
             rest = left - EDGES
@@ -459,8 +528,8 @@ if _HAS_TRITON:
                     HAS_WEIGHTS, AGE_DEPENDENT, NODES, EDGES, RUNS,
                 )
                 next_received, next_count = _received(
-                    moment, next_weight, next_begin, next_end, next_already, beta, mu, sigma,
-                    rate_scale, HAS_WEIGHTS, AGE_DEPENDENT,
+                    moment, scaled, present, next_weight, next_begin, next_end, next_already,
+                    beta, mu, sigma, rate_scale, HAS_WEIGHTS, AGE_DEPENDENT,
                 )
                 received += next_received
                 count += next_count
@@ -472,7 +541,7 @@ if _HAS_TRITON:
             if HAS_WEIGHTS or AGE_DEPENDENT:
                 rate = rate_unit * (count.to(tl.float32) * 2.0**-30)
             else:
-                rate = beta * count.to(tl.float32)
+                rate = present * count.to(tl.float32)
             low = tl.where(gap > 0.0, moment, low)
             high = tl.where(gap > 0.0, high, moment)
             guess = moment + tl.math.div_rn(gap, rate)
@@ -502,6 +571,7 @@ if _HAS_TRITON:
         counter_ptr,
         step_ptr,
         origin_ptr,
+        schedule_ptr,
         step_offset,
         time_step,
         beta,
@@ -514,6 +584,7 @@ if _HAS_TRITON:
         num_runs,
         HAS_WEIGHTS: tl.constexpr,
         AGE_DEPENDENT: tl.constexpr,
+        DEPTH: tl.constexpr,
         THEN: tl.constexpr,
         NODES: tl.constexpr,
         EDGES: tl.constexpr,
@@ -522,7 +593,7 @@ if _HAS_TRITON:
         """Find the nodes that reach their threshold by the end of the step.
 
         ``THEN`` says what to do with them: "solve" for their infection times, "list" them,
-        or only "count" them. A program reads ``EDGES`` edges at a time of ``NODES`` nodes,
+        or only "count" them. With "remain", store what is left of each threshold. A program reads ``EDGES`` edges at a time of ``NODES`` nodes,
         starting from ``first_node``, for ``RUNS`` runs.
         """
         offset = tl.program_id(0) * NODES + tl.arange(0, NODES)
@@ -540,7 +611,9 @@ if _HAS_TRITON:
         infected_at = tl.load(infected_at_ptr + entry, mask=mask, other=0.0)
         susceptible = mask & (infected_at > start)
         wanted = susceptible
-        if THEN != "count":
+        if THEN == "remain":
+            wanted = mask & (infected_at == float("inf"))
+        elif THEN != "count":
             wanted = mask & (infected_at > back)
         needed = tl.max(wanted.to(tl.int32), axis=1) > 0
         first = tl.load(row_ptr + node, mask=needed, other=0)
@@ -575,8 +648,12 @@ if _HAS_TRITON:
             most -= EDGES
 
         threshold = tl.load(threshold_ptr + entry, mask=wanted, other=0)
-        reached = received >= threshold.to(tl.int64)
-        if THEN == "count":
+        reached = (received >= threshold.to(tl.int64)) & (threshold < _NEVER)
+        if THEN == "remain":
+            left_over = tl.maximum(threshold.to(tl.int64) - received, 1).to(tl.int32)
+            left_over = tl.where(threshold < _NEVER, left_over, threshold)
+            tl.store(threshold_ptr + entry, tl.where(wanted, left_over, 0), mask=mask)
+        elif THEN == "count":
             found = tl.sum(tl.sum((susceptible & reached).to(tl.int32), axis=1), axis=0)
             if found > 0:
                 tl.atomic_add(counter_ptr, found)
@@ -597,9 +674,9 @@ if _HAS_TRITON:
                     tl.atomic_add(counter_ptr + 1, number)
                     moment = _solve_times(
                         first, degree, run[None, None, :], solve, threshold, back, stop,
-                        num_runs, source_ptr, weight_ptr, window_ptr, time_step, beta, mu,
-                        sigma, rate_unit, rate_scale, HAS_WEIGHTS, AGE_DEPENDENT, NODES,
-                        EDGES, RUNS,
+                        num_runs, source_ptr, weight_ptr, window_ptr, schedule_ptr, time_step,
+                        beta, mu, sigma, rate_unit, rate_scale, HAS_WEIGHTS, AGE_DEPENDENT,
+                        DEPTH, NODES, EDGES, RUNS,
                     )
                     tl.store(infected_at_ptr + entry, moment, mask=solve)
                 else:
@@ -620,6 +697,7 @@ if _HAS_TRITON:
         counter_ptr,
         step_ptr,
         origin_ptr,
+        schedule_ptr,
         step_offset,
         time_step,
         beta,
@@ -630,6 +708,7 @@ if _HAS_TRITON:
         num_runs,
         HAS_WEIGHTS: tl.constexpr,
         AGE_DEPENDENT: tl.constexpr,
+        DEPTH: tl.constexpr,
         ENTRIES: tl.constexpr,
         EDGES: tl.constexpr,
     ):
@@ -655,8 +734,9 @@ if _HAS_TRITON:
             threshold = tl.load(threshold_ptr + entry, mask=mask, other=0)
             moment = _solve_times(
                 first, degree, run[:, None, None], mask[:, None], threshold[:, None], back,
-                stop, num_runs, source_ptr, weight_ptr, window_ptr, time_step, beta, mu, sigma,
-                rate_unit, rate_scale, HAS_WEIGHTS, AGE_DEPENDENT, ENTRIES, EDGES, 1,
+                stop, num_runs, source_ptr, weight_ptr, window_ptr, schedule_ptr, time_step,
+                beta, mu, sigma, rate_unit, rate_scale, HAS_WEIGHTS, AGE_DEPENDENT, DEPTH,
+                ENTRIES, EDGES, 1,
             )
             tl.store(infected_at_ptr + entry, tl.reshape(moment, [ENTRIES]), mask=mask)
             block += tl.num_programs(0)
