@@ -29,8 +29,10 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering",
     "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Typing :: Typed",
 ]
 requires-python = ">=3.10"
 
@@ -66,6 +68,7 @@ all = ["triton>=3.2", "networkx>=3.0", "scipy>=1.10"]
 [project.urls]
 Homepage = "https://github.com/Shakeri-Lab/FlashSpread"
 Repository = "https://github.com/Shakeri-Lab/FlashSpread.git"
+Changelog = "https://github.com/Shakeri-Lab/FlashSpread/blob/main/CHANGELOG.md"
 
 [tool.setuptools.dynamic]
 version = {attr = "flashspread.__version__"}
@@ -73,6 +76,9 @@ version = {attr = "flashspread.__version__"}
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["flashspread*"]
+
+[tool.setuptools.package-data]
+flashspread = ["py.typed"]
 
 [tool.pytest.ini_options]
 markers = [

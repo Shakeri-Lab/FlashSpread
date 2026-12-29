@@ -18,6 +18,7 @@ INITIAL_CONDITION_DOMAIN = 0xE7037ED1A0B428DB
 MARKOV_GENERATOR_DOMAIN = 0x8EBC6AF09C88C6E3
 EPISODE_DOMAIN = 0xC2B2AE3D27D4EB4F
 FIXED_STEP_DOMAIN = 0x589965CC75374CC3
+FEISTEL_HALF_ROUNDS = 8
 
 
 def normalize_seed(seed: int, *, name: str = "seed") -> int:
@@ -108,6 +109,46 @@ def _fill_splitmix_counter_(counter: torch.Tensor, seed: int) -> torch.Tensor:
     return counter
 
 
+def random_nodes(seed: int, num_nodes: int, first: int, count: int, *, device) -> torch.Tensor:
+    """Entries ``first`` to ``first + count - 1`` of a random order of all nodes.
+
+    ``seed`` selects the order, a permutation that can be computed for any entry alone. So
+    drawing nodes costs ``O(count)``, separate ranges never share a node, and every device
+    gives the same nodes.
+
+    The permutation is a Feistel network with a SplitMix64 round function on the numbers
+    below the next power of two. It is applied again to results beyond ``num_nodes``.
+    """
+    low_bits, high_bits = feistel_widths(num_nodes)
+    low_mask, high_mask = (1 << low_bits) - 1, (1 << high_bits) - 1
+    node = torch.arange(first, first + count, dtype=torch.int64, device=device)
+    outside = torch.ones_like(node, dtype=torch.bool)
+    while bool(outside.any()):
+        low, high = node & low_mask, node >> low_bits
+        for half_round in range(FEISTEL_HALF_ROUNDS):
+            key = signed_int64(seed + (half_round + 1) * SPLITMIX_INCREMENT)
+            if half_round % 2 == 0:
+                high = high ^ (_mix64(low + key) & high_mask)
+            else:
+                low = low ^ (_mix64(high + key) & low_mask)
+        node = torch.where(outside, (high << low_bits) | low, node)
+        outside &= node >= num_nodes
+    return node
+
+
+def feistel_widths(num_nodes: int) -> tuple[int, int]:
+    """Bits in the lower and upper half of the numbers that :func:`random_nodes` permutes."""
+    bits = max(2, (num_nodes - 1).bit_length())
+    return bits // 2, bits - bits // 2
+
+
+def _mix64(word: torch.Tensor) -> torch.Tensor:
+    """The SplitMix64 output function on int64 tensors."""
+    word = (word ^ _logical_right_shift(word, 30)) * SPLITMIX_MULTIPLIER_1
+    word = (word ^ _logical_right_shift(word, 27)) * SPLITMIX_MULTIPLIER_2
+    return word ^ _logical_right_shift(word, 31)
+
+
 def _logical_right_shift(value: torch.Tensor, bits: int) -> torch.Tensor:
     """Logical uint64 shift expressed with supported signed int64 ops."""
     return (value >> bits) & ((1 << (64 - bits)) - 1)
@@ -150,9 +191,11 @@ __all__ = [
     "INITIAL_CONDITION_DOMAIN",
     "MARKOV_GENERATOR_DOMAIN",
     "UINT64_MASK",
+    "feistel_widths",
     "normalize_seed",
     "offset_seed",
     "project_seed",
+    "random_nodes",
     "resolve_seed",
     "signed_int64",
     "splitmix64_word",

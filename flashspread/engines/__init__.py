@@ -15,20 +15,12 @@ import copy
 import importlib
 import operator
 from typing import TYPE_CHECKING
-import warnings
 
 if TYPE_CHECKING:
     import torch
 
     from ..config import EngineConfig, _ResolvedEnginePlan
 
-
-_HISTORICAL_EXPORTS = {
-    "RenewalEngineTunable",
-    "RenewalEngineTunableCUDAGraph",
-    "estimate_flops_per_step",
-    "estimate_memory_bytes_per_step",
-}
 
 _LAZY_EXPORTS = {
     "MarkovianEngine": ("flashspread.engines.markovian", "MarkovianEngine"),
@@ -73,22 +65,6 @@ _LAZY_EXPORTS = {
         "flashspread.engines.renewal_fixed_step",
         "RenewalEngineFixedStepFused",
     ),
-    "RenewalEngineTunable": (
-        "flashspread.engines.renewal_tunable",
-        "RenewalEngineTunable",
-    ),
-    "RenewalEngineTunableCUDAGraph": (
-        "flashspread.engines.renewal_tunable",
-        "RenewalEngineTunableCUDAGraph",
-    ),
-    "estimate_flops_per_step": (
-        "flashspread.engines.renewal_tunable",
-        "estimate_flops_per_step",
-    ),
-    "estimate_memory_bytes_per_step": (
-        "flashspread.engines.renewal_tunable",
-        "estimate_memory_bytes_per_step",
-    ),
 }
 
 
@@ -96,13 +72,6 @@ def __getattr__(name: str):
     target = _LAZY_EXPORTS.get(name)
     if target is None:
         raise AttributeError(f"module 'flashspread.engines' has no attribute {name!r}")
-    if name in _HISTORICAL_EXPORTS:
-        warnings.warn(
-            f"{name} is a historical synthetic-benchmark API; use the production "
-            "engines and experiments/perf_model.py instead",
-            DeprecationWarning,
-            stacklevel=2,
-        )
     module_name, attribute = target
     value = getattr(importlib.import_module(module_name), attribute)
     globals()[name] = value
@@ -122,7 +91,7 @@ RENEWAL_DEFAULTS = {
 
 MARKOVIAN_DEFAULTS = {
     "max_prob": 0.1,   # Maximum transition probability per step
-    "theta": 0.01,     # Target fraction of nodes transitioning
+    "theta": 0.01,     # Largest expected share of nodes that change in a leap
     "tau_max": 1.0,    # Maximum time step
     "steps_per_launch": 50,  # Explicit CUDA Graph batch size
 }
@@ -219,7 +188,9 @@ def _create_fixed_step(graph, model, plan: _ResolvedEnginePlan):
     module = importlib.import_module("flashspread.engines.renewal_fixed_step")
     options = plan.factory_kwargs()
     model = copy.copy(model)
-    model.transmission_mode = options.pop("transmission_mode")
+    transmission_mode = options.pop("transmission_mode")
+    if hasattr(model, "transmission_mode"):
+        model.transmission_mode = transmission_mode
     common = {
         "device": plan.device,
         "seed": plan.seed,
@@ -409,7 +380,8 @@ def create_markovian_engine(
         model: Markovian compartmental model (e.g., SISModel, SIRModel)
         device: PyTorch device (default: "cuda")
         max_prob: Maximum allowed transition probability per step.
-        theta: Target fraction of nodes transitioning in a step.
+        theta: Largest expected number of transitions in a step, as a fraction of
+            all nodes and, times ten, of the infected ones.
         tau_min: Preferred time-step floor; ``max_prob`` takes precedence.
         tau_max: Maximum time step.
         seed: Base random seed. ``None`` draws a fresh one, reported by the

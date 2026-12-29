@@ -74,7 +74,7 @@ def main():
     print("=" * 52)
     print(f"  peak infected : {traj.peak_infected} at t={traj.peak_time:.1f}")
     print(f"  attack rate   : {traj.final_attack_rate:.1%}")
-    print(f"  end time      : {traj.times[-1]:.1f}  (first step at/past {target_time:.1f})")
+    print(f"  end time      : {traj.times[-1]:.1f}")
     print(f"  wall clock    : {elapsed:.2f}s")
 
     # Population must be conserved at every recorded sample.

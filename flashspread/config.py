@@ -11,7 +11,7 @@ from .utils import _DeviceLike, validate_fp32_control
 
 Backend = Literal["auto", "reference", "fused"]
 Execution = Literal["auto", "eager", "cuda_graph"]
-Traversal = Literal["auto", "thread", "warp", "merge"]
+Traversal = Literal["auto", "thread", "degree", "warp", "merge"]
 Transmission = Literal["model", "constant", "age_dependent"]
 Precision = Literal["fp32", "bf16_weights", "mixed"]
 Stepping = Literal["auto", "adaptive", "fixed"]
@@ -105,6 +105,25 @@ def supports_fused_renewal(model) -> bool:
         if getattr(getattr(model, name, None), "__func__", None) is not original_hook:
             return False
     return True
+
+
+def as_fixed_step_model(model):
+    """The SEIR model that fixed steps simulate for ``model``, or None if there is none.
+
+    An SIR model is an SEIR model without a latent period.
+    """
+    if supports_fused_renewal(model):
+        return model
+    if supports_builtin_markovian(model) != "sir":
+        return None
+    from .models import SEIRModel
+    from .models.holding_times import Exponential, Fixed
+
+    if not float(model.gamma) > 0.0:
+        raise ValueError("fixed steps need a positive recovery rate gamma")
+    return SEIRModel(
+        beta=float(model.beta), latent=Fixed(0.0), infectious=Exponential(1.0 / float(model.gamma))
+    )
 
 
 def supports_builtin_markovian(model) -> str | None:
@@ -204,7 +223,7 @@ class EngineConfig:
     allocates memory or captures a CUDA Graph.
 
     ``stepping="fixed"`` advances the built-in SEIR model in equal steps of
-    ``time_step``; ``None`` derives the step from the model and the graph. See
+    ``time_step``; ``None`` derives the step from the latent period. See
     :class:`~flashspread.engines.renewal_fixed_step.RenewalEngineFixedStep`.
 
     ``stepping="adaptive"`` chooses every step from the current rates. ``epsilon``
@@ -216,6 +235,10 @@ class EngineConfig:
     ``stepping="auto"`` takes fixed steps for the built-in SEIR model and adaptive ones
     for every other model. A setting that only adaptive steps have, such as
     ``epsilon``, ``tau_max``, ``precision``, or ``compact``, also selects adaptive steps.
+
+    ``traversal`` changes how a GPU works through the edges, never the result.
+    ``"degree"``, for fixed steps, orders nodes by their number of sources and gives each
+    hub a program. ``"warp"`` and ``"merge"`` are for adaptive steps.
 
     ``batch_steps`` is the number of steps in one CUDA Graph replay: by default 50,
     or 10 of the much longer fixed steps.
@@ -243,7 +266,7 @@ class EngineConfig:
         choices = {
             "backend": (self.backend, {"auto", "reference", "fused"}),
             "execution": (self.execution, {"auto", "eager", "cuda_graph"}),
-            "traversal": (self.traversal, {"auto", "thread", "warp", "merge"}),
+            "traversal": (self.traversal, {"auto", "thread", "degree", "warp", "merge"}),
             "transmission": (
                 self.transmission,
                 {"model", "constant", "age_dependent"},
@@ -316,18 +339,27 @@ class EngineConfig:
             if field.name not in _FIXED_STEP_SETTINGS
             and getattr(self, field.name) != field.default
         ]
-        if self.traversal == "merge":
-            given.append("traversal='merge'")
+        if self.traversal in ("warp", "merge"):
+            given.append(f"traversal={self.traversal!r}")
         return given
 
     @property
     def _requires_fixed_steps(self) -> bool:
-        return self.stepping == "fixed" or self.time_step is not None
+        return (
+            self.stepping == "fixed"
+            or self.time_step is not None
+            or self.traversal == "degree"
+        )
 
     def _validate_stepping(self) -> None:
         """Reject options that the chosen kind of step would silently ignore."""
-        if self.stepping == "adaptive" and self.time_step is not None:
-            raise ValueError("time_step has no effect with stepping='adaptive'")
+        if self.stepping == "adaptive":
+            for name, given in (
+                ("time_step", self.time_step is not None),
+                ("traversal='degree'", self.traversal == "degree"),
+            ):
+                if given:
+                    raise ValueError(f"{name} has no effect with stepping='adaptive'")
         if self._requires_fixed_steps and self._adaptive_settings:
             raise ValueError(
                 f"fixed steps do not support {', '.join(self._adaptive_settings)}; "
@@ -336,10 +368,16 @@ class EngineConfig:
 
     def _takes_fixed_steps(self, model, *, markovian: bool) -> bool:
         supported = not markovian and supports_fused_renewal(model)
+        if supported and model.needs_fixed_steps and (
+            self.stepping == "adaptive" or self._adaptive_settings
+        ):
+            from .models.compartmental import NEEDS_FIXED_STEPS
+
+            raise TypeError(NEEDS_FIXED_STEPS)
         if self._requires_fixed_steps:
-            if not supported:
+            if as_fixed_step_model(model) is None:
                 raise TypeError(
-                    "fixed steps require the exact, unmodified built-in SEIRModel"
+                    "fixed steps require the exact, unmodified built-in SEIRModel or SIRModel"
                 )
             return True
         return self.stepping == "auto" and supported and not self._adaptive_settings
@@ -354,6 +392,10 @@ class EngineConfig:
     ) -> _ResolvedEnginePlan:
         """Resolve declarative policy once into a typed construction plan."""
         fixed = self._takes_fixed_steps(model, markovian=markovian)
+        if fixed and markovian:
+            if self.transmission != "model":
+                raise ValueError("transmission is not configurable for Markovian models")
+            markovian, model = False, as_fixed_step_model(model)
         backend = self.backend
         if backend == "auto":
             backend = (

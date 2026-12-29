@@ -233,18 +233,22 @@ class TestSimulatorCPU:
 
     def test_engine_options_are_forwarded_and_unknowns_rejected(self):
         g = _graph()
-        sim = fs.Simulator(
-            g,
-            _seir(),
-            device="cpu",
-            seed=17,
-            epsilon=0.07,
-            tau_max=0.4,
-        )
+        with pytest.warns(DeprecationWarning, match="instead of epsilon, tau_max"):
+            sim = fs.Simulator(
+                g,
+                _seir(),
+                device="cpu",
+                seed=17,
+                epsilon=0.07,
+                tau_max=0.4,
+            )
         assert sim.engine.epsilon == pytest.approx(0.07)
         assert sim.engine.tau_max == pytest.approx(0.4)
         assert sim.engine._seed == 17
-        with pytest.raises(TypeError, match="unexpected keyword"):
+        with (
+            pytest.raises(TypeError, match="unexpected keyword"),
+            pytest.warns(DeprecationWarning),
+        ):
             fs.Simulator(g, _seir(), device="cpu", misspelled_option=True)
 
     def test_factory_does_not_mutate_shared_model(self):

@@ -11,6 +11,7 @@ Three things went stale unnoticed and each is cheap to pin:
   traversals and the whole compaction path were in exactly that position.
 """
 
+import importlib.util
 import re
 from pathlib import Path
 
@@ -57,6 +58,42 @@ def test_publish_is_gated_on_the_test_workflow():
         assert re.search(pattern, publish, re.MULTILINE), (
             f"the {job!r} job must declare `needs:` on the verify job"
         )
+
+
+def test_publishing_requires_a_gpu_record_of_the_same_source():
+    """CI cannot run the kernels, so a release needs proof that somebody did."""
+    build = _read(".github/workflows/publish.yml").split("  build:")[1].split("  publish:")[0]
+    assert build.index("gpu_release_check.py --verify") < build.index("python -m build")
+
+    path = REPOSITORY / "experiments" / "gpu_release_check.py"
+    spec = importlib.util.spec_from_file_location("gpu_release_check", path)
+    check = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check)
+    good = {
+        "digest": check.digest(),
+        "environment": {"device": "NVIDIA A100"},
+        "quick": False,
+        "results": {"tests": {"passed": 60, "failed": []}, "accuracy": {"within_limits": True}},
+        "errors": {},
+    }
+    assert check.problems(good) == []
+    for change in (
+        {"digest": "of an older version"},
+        {"environment": {"device": "cpu"}},
+        {"quick": True},
+        {"errors": {"timing": "RuntimeError"}},
+        {"results": {**good["results"], "tests": {"passed": 60, "failed": ["test"]}}},
+        {"results": {**good["results"], "tests": {"passed": 0, "failed": []}}},
+        {"results": {**good["results"], "accuracy": {"within_limits": False}}},
+        {"results": {}},
+    ):
+        assert check.problems({**good, **change}), change
+
+
+def test_versions_and_changelog_agree():
+    version = re.search(r'__version__ = "(.+)"', _read("flashspread/__init__.py")).group(1)
+    assert f"\nversion: {version}\n" in _read("CITATION.cff")
+    assert _read("CHANGELOG.md").split("\n## ")[1].startswith(version)
 
 
 def test_every_acceptance_preset_is_documented_as_evidence():

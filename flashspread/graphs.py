@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import torch
 
-from .core.graph import GraphCSR, graph_from_edge_list
+from .core.graph import GraphCSR, LayeredGraph, graph_from_edge_list
 from .core.network import (
     BarabasiAlbertGraph,
     FixedDegreeGraph,
@@ -56,6 +56,15 @@ def from_edges(
     if weights is not None:
         weights = torch.as_tensor(weights, device=target)
     return graph_from_edge_list(edge_index, num_nodes, weights, symmetric)
+
+
+def layers(**graphs) -> LayeredGraph:
+    """Combine graphs of the same nodes, such as ``layers(home=..., work=...)``.
+
+    ``SEIRModel(beta={"home": ..., "work": ...})`` then gives each layer a transmission rate
+    of its own.
+    """
+    return LayeredGraph(graphs)
 
 
 def from_csr(

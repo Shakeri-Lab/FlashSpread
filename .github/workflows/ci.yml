@@ -37,13 +37,7 @@ jobs:
       # tests/test_repo_hygiene.py asserts the two stay in sync, so a change
       # here without a docs change fails the suite rather than drifting.
       - name: Lint
-        run: |
-          ruff check flashspread tests examples \
-            experiments/benchmark_acceptance.py \
-            experiments/benchmark_markovian.py \
-            experiments/benchmark_ensemble.py \
-            experiments/perf_model.py \
-            experiments/ensemble_perf_model.py
+        run: ruff check flashspread tests examples experiments
 
   test:
     name: CPU tests (py${{ matrix.python-version }})
@@ -51,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -96,8 +90,8 @@ jobs:
           print(f"collected {collected} CPU tests")
           # Guards against a collection error or an over-broad skip silently
           # reducing CI to a no-op. Raise this floor as the suite grows.
-          if collected < 250:
-              raise SystemExit(f"expected >= 250 CPU tests, collected {collected}")
+          if collected < 400:
+              raise SystemExit(f"expected >= 400 CPU tests, collected {collected}")
           PY
 
   latest-deps:

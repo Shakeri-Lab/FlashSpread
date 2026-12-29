@@ -47,6 +47,7 @@ from ..utils import (
     validate_model_contract,
     validate_population_count,
 )
+from .markovian import builtin_recovery_rate, choose_leap
 
 
 _INIT_DOMAIN = 0x243F6A8885A308D3
@@ -197,6 +198,7 @@ class ReferenceEnsembleEngine:
                 raise ValueError("theta is a target fraction and must be <= 1")
             if self.tau_min > self.tau_max:
                 raise ValueError("require 0 < tau_min <= tau_max")
+            self._recovery_rate = builtin_recovery_rate(self.model)
 
         self._transmission_age_dependent = (
             not self._markovian
@@ -526,12 +528,18 @@ class ReferenceEnsembleEngine:
             total_rate = self.rates.sum(dim=0)
             if not bool(torch.isfinite(total_rate).all()):
                 raise FloatingPointError("ensemble total transition rates must be finite")
-            event_target = self.theta * self.num_nodes / total_rate
-            event_target = torch.clamp(event_target, min=self.tau_min)
-            probability_bound = -math.log1p(-self.max_prob) / max_rate
-            selected = torch.minimum(event_target, probability_bound)
-            selected = torch.minimum(selected, tau_max)
-            chosen = torch.where(total_rate <= 0.0, tau_max, selected)
+            leap, shedding, chosen = choose_leap(
+                total_rate,
+                max_rate,
+                self.count_infected().to(max_rate),
+                self.num_nodes,
+                max_prob=self.max_prob,
+                theta=self.theta,
+                tau_min=self.tau_min,
+                tau_max=self.tau_max,
+                recovery_rate=self._recovery_rate,
+            )
+            self._leap, self._shedding = leap, shedding
         else:
             candidate = self.epsilon / max_rate
             selected = torch.minimum(candidate, tau_max)
@@ -549,8 +557,14 @@ class ReferenceEnsembleEngine:
             )
         self._compute_rates()
         self._choose_tau()
+        exposure = self.tau[None, :]
+        if self._markovian:
+            sources = torch.zeros_like(self.state, dtype=torch.bool)
+            for state in self.inducer_states:
+                sources |= self.state == state
+            exposure = torch.where(sources, self._leap, self._shedding)
         self.event_prob.copy_(self.rates)
-        self.event_prob.mul_(-self.tau[None, :]).expm1_().neg_()
+        self.event_prob.mul_(-exposure).expm1_().neg_()
         uniforms = self._markovian_uniform() if self._markovian else self._renewal_uniform()
         torch.lt(uniforms, self.event_prob, out=self.event_mask)
 

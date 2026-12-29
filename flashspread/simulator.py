@@ -13,7 +13,8 @@ methods return different second elements (state vs. event count), and the model
 itself, so both model families work through one interface.
 
 Power users keep full access to the engine zoo via ``flashspread.engines`` and
-can inject a pre-built engine with ``engine=``.
+can inject a pre-built engine with ``engine=``. For many runs of one model, see
+:class:`flashspread.Ensemble`.
 
 Example:
     >>> import flashspread as fs
@@ -26,12 +27,12 @@ Example:
 
 from __future__ import annotations
 
-import math
+import warnings
 
 import numpy as np
 
 from .config import EngineConfig
-from .trajectory import Trajectory
+from .trajectory import Trajectory, sample_times
 from .utils import (
     is_markovian,
     resolve_device,
@@ -86,9 +87,9 @@ class Simulator:
         engine: optional pre-built engine to use verbatim (escape hatch); when
             given, engine auto-selection is skipped. It keeps its own random
             stream unless ``seed`` is also given, which reseeds it.
-        **engine_kwargs: legacy keywords for the engine factory (e.g. ``epsilon``,
-            ``tau_max``, ``steps_per_launch``, ``use_cuda_graph``). They always select
-            adaptive steps.
+        **engine_kwargs: deprecated. Keywords for the engine factory, such as
+            ``epsilon`` or ``use_cuda_graph``. They always select adaptive steps; use
+            ``config`` instead.
 
     Note:
         CPU execution is a correctness/reference path for both engine families.
@@ -110,6 +111,13 @@ class Simulator:
             raise ValueError(
                 "pass either config=EngineConfig(...) or legacy engine keyword "
                 "arguments, not both"
+            )
+        if engine_kwargs:
+            warnings.warn(
+                "engine keywords of Simulator are deprecated and always select adaptive "
+                f"steps; pass config=EngineConfig(...) instead of {', '.join(engine_kwargs)}",
+                DeprecationWarning,
+                stacklevel=2,
             )
         if engine is not None and device is None and hasattr(engine, "device"):
             device = engine.device
@@ -337,9 +345,9 @@ class Simulator:
         Records the initial state, then every ``record_every`` time units, then the
         final state.
 
-        With fixed steps, the default for the built-in SEIR model, the run ends at the
-        first step at or past ``until``, batched or not. Samples are exact multiples of
-        ``record_every`` after the start, because the engine keeps event times.
+        With fixed steps, the default for the built-in SEIR model, the run ends exactly at
+        ``until``. Samples are exact multiples of ``record_every`` after the start,
+        because the engine keeps event times.
 
         .. warning::
            **With adaptive steps, sample and stop times are granular, not exact.**
@@ -385,8 +393,8 @@ class Simulator:
             getattr(self.model, "susceptible", 0), len(names)
         )
         sample = (
-            self._sample_afterwards
-            if hasattr(self._engine, "counts_at")
+            self._sample_events
+            if hasattr(self._engine, "counts_during")
             else self._sample_between_steps
         )
         times, counts = sample(until, record_every)
@@ -429,15 +437,13 @@ class Simulator:
             record()                               # final state
         return times, rows
 
-    def _sample_afterwards(self, until: float, record_every: float):
-        """Advance to ``until``, then count from the engine's stored event times."""
+    def _sample_events(self, until: float, record_every: float):
+        """Advance to ``until`` and count from the engine's stored event times."""
         start = self.current_time
-        self._engine.simulate_until(until)
-        end = self.current_time
-        self._has_stepped = self._has_stepped or end > start
-        samples = max(0, math.ceil((end - start) / record_every - 1e-9))
-        times = np.append(start + record_every * np.arange(samples), end)
-        return times, self._engine.counts_at(times).cpu().numpy()
+        times = sample_times(start, max(start, float(until)), record_every)
+        counts = self._engine.counts_during(times).numpy()
+        self._has_stepped = self._has_stepped or self.current_time > start
+        return times, counts
 
     def __repr__(self) -> str:
         kind = "markovian" if is_markovian(self.model) else "renewal"

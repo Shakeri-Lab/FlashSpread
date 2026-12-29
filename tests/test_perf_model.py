@@ -26,7 +26,7 @@ def test_unique_storage_usage_counts_aliases_once_and_full_storage():
     assert usage.total_bytes == (
         base.untyped_storage().nbytes() + separate.untyped_storage().nbytes()
     )
-    assert usage.total_bytes > one_element_view.nbytes + separate.nbytes
+    assert usage.total_bytes > 1 * 4 + 5 * 2
 
 
 def test_unique_storage_usage_rejects_non_tensors():

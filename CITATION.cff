@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+message: If you use FlashSpread in your research, please cite the article below.
+title: FlashSpread
+type: software
+license: MIT
+repository-code: https://github.com/Shakeri-Lab/FlashSpread
+version: 2.2.0
+authors:
+  - family-names: Shakeri
+    given-names: Heman
+preferred-citation:
+  type: article
+  title: "FlashSpread: IO-Aware GPU Simulation of Non-Markovian Epidemic Dynamics via Kernel Fusion"
+  authors:
+    - family-names: Shakeri
+      given-names: Heman
+    - family-names: Moradi-Jamei
+      given-names: Behnaz
+    - family-names: Vajdi
+      given-names: Aram
+    - family-names: Ardjmand
+      given-names: Ehsan
+  journal: arXiv preprint arXiv:2604.22092
+  url: https://arxiv.org/abs/2604.22092
+  year: 2026

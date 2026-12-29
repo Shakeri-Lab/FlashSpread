@@ -33,13 +33,13 @@ trajectory = (
 
 Rules for public API work:
 
-- Prefer `EngineConfig` for new configuration. Legacy `**engine_kwargs` remain for
-  compatibility, but callers cannot combine them with `config=`.
+- Prefer `EngineConfig` for new configuration. `Simulator(**engine_kwargs)` is deprecated, and
+  callers cannot combine it with `config=`.
 - Keep direct engine classes and factory functions available for power users, tests, and
   benchmarks. Do not make them the recommended introductory API.
-- `Simulator` is intentionally scalar. Independent shared-graph trajectories use
-  `flashspread.engines.create_ensemble_engine`; their per-replica clocks do not fit the
-  scalar `Trajectory` contract.
+- `Simulator` is intentionally scalar. Many runs on one graph use `Ensemble`, which takes
+  fixed steps, or `flashspread.engines.create_ensemble_engine` for adaptive ones, whose
+  per-replica clocks do not fit a common time axis.
 - Keep both examples facade-based and runnable on CPU or CUDA. They should demonstrate
   `EngineConfig`, `Simulator`, `Trajectory`, and CSR-native graph construction.
 
@@ -57,6 +57,7 @@ Rules for public API work:
 - Graph indices and weights are immutable while an engine is bound. Use
   `graph.with_weights(...)` and construct a new engine for changed weights.
 - Engines accept a `GraphCSR` directly or a wrapper whose `.csr` is a `GraphCSR`.
+  `LayeredGraph` is such a wrapper, and also knows the layer of each edge.
 
 ### Markovian SIS/SIR
 
@@ -64,6 +65,11 @@ Markovian execution has CPU reference and CUDA implementations. Each internal le
 evaluates rates and samples events over all `N` nodes, then propagates influence through
 the outgoing edges of changed nodes. The work is
 `O(N + sum(deg_out(v) for v in changed_frontier))`, not sparse `O(K)`.
+
+`choose_leap` in `engines/markovian.py` states how long a leap is and how SIS and SIR make up
+for rates that are frozen during it. The CPU path and the adaptive ensembles call it, and
+`_markov_finalize_tau_kernel` must follow it. `step()` returns the time that passes, which is a
+little shorter than the leap while an outbreak grows.
 
 Automatic Markovian dispatch is eager on both CPU and CUDA. Exact built-in SIS/SIR can use
 explicit CUDA Graph batching, but that is opt-in through `EngineConfig(execution="cuda_graph")`.
@@ -93,25 +99,70 @@ uses the same method with and without a GPU. `EngineConfig._takes_fixed_steps` h
 rule. The README and `results/gpu_review_check/` have the accuracy and timings behind it.
 `renewal_fixed_step.py` states the scheme. Keep these properties, which the tests pin:
 
-- All randomness is drawn in `_draw_future`, when a run starts or its state changes. Steps
-  and kernels are deterministic, so two time steps with one seed can be compared directly.
-- No dose is lost between steps, so apart from rounding the set of nodes ever infected does
-  not depend on the step. Compare event times node by node with an exact solution, not only
-  averages.
-- The three event-time arrays are the state. `state`, `age`, and all counts are derived from
-  them, and `Simulator.run` samples them afterwards through `counts_at`.
-- The dose kernel finishes before the expose kernel starts, and no program reads what
+- All randomness is drawn when a run starts, gets a new initial state, or is reseeded. Steps
+  are deterministic, so two time steps with one seed can be compared directly. A draw depends
+  on the seed, the episode, the node's number, and its purpose, and on nothing else.
+  `tests/test_random_streams.py` holds values that must never change after 2.0.
+- `seed_infection` takes nodes from one keyed random order (`host_rng.random_nodes`). It
+  leaves all other nodes alone, and further calls take further nodes.
+- No dose is lost between steps, so the set of nodes ever infected does not depend on the
+  step. Compare event times node by node with an exact solution, not only averages.
+- Infection time, latent period, and infectious period are the state. Everything else is
+  derived from them, and `Simulator.run` samples them afterwards through `counts_at`.
+- Results are final one step later, so the engine keeps one step ahead of its clock. Never
+  return an event ahead of the clock, and never change one behind it: `run(40)` followed by
+  `run(80)` must give the bits of `run(80)`.
+- Doses are integers in units of `2**-22`, rounded edge by edge, so sums do not depend on the
+  order of the edges. All other arithmetic is single IEEE fp32 operations. Compile these
+  kernels with `enable_fp_fusion=False` and divide with `tl.math.div_rn`. For constant
+  transmission the kernels must then give the bits of the PyTorch engine.
+- On graphs with hubs, the GPU engine stores nodes by falling degree (`_numbers`, `_places`).
+  Random numbers belong to a node's number, not its place, and every public result is in the
+  order of numbers. The traversal must never change a result.
+- The commit kernel finishes before the screen kernel starts, and no program reads what
   another program of the same launch writes.
+- `Transmission` holds the integral of `beta` over time. For a schedule it is a table, and
+  the kernels' `_transmission` must do the same single operations. A constant `beta` keeps the
+  code path, and the bits, of version 2.0.
+- Every holding-time law is a table of the logarithm of time over normal deviates, except the
+  log-normal one. Interventions use a node's random numbers from the fourth on, one per
+  intervention, in the order of `model.interventions`.
+- A vaccination restarts the steps at its time (`_vaccinate`, `FixedStepBatch.vaccinate`).
+- Without a latent period (`_repeats`), a step is repeated until no infection time changes by
+  more than the solver's tolerance. Keep the old time then: the solver starts at the end of
+  the step, so later sources still nudge its result, and passes would never settle otherwise.
+  `SIRModel` becomes such an SEIR model in `config.as_fixed_step_model`.
+- With layers of contacts, a source has a window and a dose per layer, and `_columns` holds
+  `source * layers + layer` for each edge. The screen kernel therefore needs no change. Tiles
+  must have a power of two of entries, so the solver rounds the number of layers up.
+- If immunity wanes, a node is renewed in the step in which its immunity ends (`_renew`), one
+  step ahead of the clock. Its threshold counts from `_base`, the dose received by `_since`, which
+  is worked out again as long as sources of the step before can move. `_since` must therefore lie
+  strictly after the start of that step. Earlier infections are forgotten, so count with
+  `counts_during`. Doses are counted anew every `STEPS_PER_COUNT` steps to stay small.
+- `Ensemble` learns the order of steps, vaccinations, and counts from a `Rehearsal`, which goes
+  through the control flow of a single run without computing anything.
+- Only fixed steps have these features. `SEIRModel.prepare`, which every adaptive engine calls,
+  raises if the model has any.
+- The Triton interpreter accepts code that the compiler rejects.
+  `tests/test_kernel_compilation.py` compiles every kernel without a GPU; add new variants.
 - `EngineConfig` never ignores an adaptive-only setting: it selects adaptive steps with
   `stepping="auto"` and is rejected with `stepping="fixed"` or `time_step`. Legacy engine
   keywords always select adaptive steps.
-- `default_time_step` is one day for the quick-start SEIR model (`beta=0.25`, `mean_ei=5`,
-  `median_ei=4`, `mean_ir=7.5`, `median_ir=5`, degree 8). A shorter infectious period, faster
-  transmission, or more contacts shorten it. Without that, the epidemic curve was off by up to
-  2.3% of the population at 64 times that transmission rate. When changing the rule,
-  compare with a much finer step or exact simulation over a wide range of models and graphs.
+- `default_time_step` is the 15% quantile of the latent period, rounded down to a power of
+  two: two days for the quick-start SEIR model. Errors come only from nodes that are infected
+  and turn infectious within a step or two. When changing the rule, compare with exact
+  simulation over a wide range of models and graphs.
+- `infection_time_errors()` finds stepping errors without a reference simulation.
 
-### Ensembles
+### Ensembles with fixed steps
+
+`Ensemble` keeps a `RenewalEngineFixedStep` for its parameters. On a CPU that engine computes
+the runs one after another. On CUDA a `FixedStepBatch` computes many side by side, with the
+kernels of single runs. Run `r` must equal the scalar run with `episode=r` bit for bit, for any
+number of runs, tile, and batch size. New features must keep this for constant transmission.
+
+### Ensembles with adaptive steps
 
 Ensemble state, age, and rates are node-major `[N, R]`; `tau` and `current_time` are `[R]`.
 Every replica has an independent clock and random stream while sharing one CSR graph. CUDA
@@ -129,8 +180,8 @@ per-replica reductions, and a tiled transition phase.
   next even value. Read `sim.steps_per_launch` for the effective window.
 - `run(until=T)` stops at the first completed internal step or replay window at or beyond
   `T`; `trajectory.times[-1]` is the actual end time. Recording is sampled at completed
-  steps/windows, not interpolated or backfilled. Fixed steps differ: the run ends at the
-  first step at or beyond `T`, and samples are exact.
+  steps/windows, not interpolated or backfilled. Fixed steps differ: the run ends exactly at
+  `T`, and samples are exact.
 - `EngineConfig.batch_steps` is `None` until resolved: 50 adaptive steps, or 10 fixed ones.
   `epsilon` is `None` too, so that asking for its default of 0.03 selects adaptive steps.
 - `compact=True` requires fused CUDA Graph execution with thread traversal. If traversal is
@@ -182,10 +233,16 @@ let the `tl.static_assert` in `_bernoulli_from_words` enforce it.
   adaptive steps and now differ from earlier versions (see tag `jocs-submission` for the
   earlier adaptive-default snapshot). `stepping="adaptive"`, any adaptive-only setting, or
   any legacy engine keyword still selects the adaptive engines, whose seeded trajectories are
-  bitwise unchanged. Two things to know when porting code: `Simulator.step()` now covers one
-  day of the quick-start SEIR model on CPU and ten on CUDA, so set `time_step` and
-  `batch_steps` for finer control; and `engine.state` and `engine.age` are computed on access,
-  so change them through `set_initial_state`, not in place.
+  bitwise unchanged. Two things to know when porting code: `Simulator.step()` now covers two
+  days of the quick-start SEIR model on CPU and twenty on CUDA, so set `time_step` and
+  `batch_steps` for finer control; and `engine.state`, `engine.age`, and the event times are
+  computed on access, so change them through `set_initial_state`, not in place.
+- **Exact infection times.** Version 2 solves for infection times where version 1 interpolated,
+  takes longer steps, and chooses other initial nodes. All seeded fixed-step results differ.
+- **SIS and SIR leaps.** Version 1 limited the events of a leap only to 1% of all nodes, so
+  small outbreaks grew too slowly: with ten infected nodes the rise came up to 0.9 time units
+  late at 200,000 nodes. Leaps now also depend on the infected count, and two known errors
+  of a leap are corrected. All seeded SIS and SIR results differ from version 1.
 - **Ensemble trajectories: version-dependent, and the A100 baseline is unaffected.** The
   historical packed 64-bit counter collapsed every transition probability to `p * 2**-32`
   *only on the Triton versions that widen the Philox words*. Measured with the historical
@@ -238,20 +295,17 @@ CPU/development checks:
 ```bash
 python -m pip install -e ".[dev]"
 python -m pytest
-ruff check flashspread tests examples \
-  experiments/benchmark_acceptance.py \
-  experiments/benchmark_markovian.py \
-  experiments/benchmark_ensemble.py \
-  experiments/perf_model.py \
-  experiments/ensemble_perf_model.py
+ruff check flashspread tests examples experiments
 ```
 
-For GPU tests, install `.[dev,gpu]` and run `python -m pytest -m gpu`, or submit
-`slurm/run_gpu_validation.sbatch`, which runs the whole `gpu` selection and writes a JSON
-report to shared storage. The latest complete local run collects **495 tests**: the full
-invocation reports **435 passed, 60 skipped**, and `-m "not gpu"` (what CI runs) reports
-**435 passed, 2 skipped, 58 deselected**. Measured on Python 3.12.3, PyTorch 2.16.0+cpu,
-Triton 3.9.0. Quote the environment whenever you quote the counts — the skip total moves
+For GPU tests, install `.[dev,gpu]` and run `python -m pytest -m gpu`. Before a release, submit
+`slurm/run_gpu_release_check.sbatch` and commit the record that it writes to
+`results/release/`. The record holds a digest of `flashspread/`, and `publish.yml` refuses to
+publish any other source. List every change of seeded results in `CHANGELOG.md`.
+
+The latest complete local run collects **628 tests**: the full invocation reports **533 passed,
+95 skipped**, and `-m "not gpu"` (what CI runs) reports **533 passed, 2 skipped, 93 deselected**.
+Measured on Python 3.12.3, PyTorch 2.16.0+cpu, Triton 3.9.0. Quote the environment whenever you quote the counts — the skip total moves
 with Triton and CUDA availability, so a bare number goes stale silently.
 
 Kernel tests that execute under `TRITON_INTERPRET=1` are gated by
@@ -287,20 +341,18 @@ Evidence rules:
   `N * replicas / step wall time`. Neither metric is realized transitions or unique nodes.
 - The regular acceptance workload is a seeded circulant; say so explicitly.
 - Construction, checkpoint restoration, and warmup are outside the timed target.
-- `experiments/benchmark_roofline.py` is historical synthetic exploration, not production
-  characterization. Nsight Compute failed with `ERR_NVGPUCTRPERM`; do not assert a
-  compute-bound or memory-bound roofline classification without hardware counters.
+- Nsight Compute failed with `ERR_NVGPUCTRPERM`; do not assert a compute-bound or
+  memory-bound roofline classification without hardware counters.
 - `results/acceptance/<case>-<commit>.json` is the current evidence set, produced by
   `slurm/run_acceptance_matrix.sbatch` (all ten documented measurements, one array task
   each, pinned to `-C a100_80gb`). Each file records the commit, a source digest, the
   environment and clock/throttle samples either side of the timed work, and the harness
   refuses to run against a worktree that does not match HEAD.
-- `results/gpu_review_check/` holds the output of `experiments/gpu_review_check.py`: fixed
-  against adaptive steps, both against exact simulation, and the circulant against a random
-  regular graph.
-- `results/speed_check/` and `logs/a100_final_*.json` are historical measurements from
-  older pipelines. Prefer `results/acceptance/`. `logs/` is ignored; never force-add the
-  whole directory.
+- `results/gpu_review_check/` holds measurements of version 1: fixed against adaptive steps,
+  both against exact simulation, and the circulant against a random regular graph.
+- `results/release/` holds the records of `experiments/gpu_release_check.py`.
+- Scripts and results of older pipelines, among them those behind the submitted article, are at
+  commit `db0928d`. `logs/` is ignored; never force-add the whole directory.
 
 ## Repository layout
 
@@ -308,8 +360,9 @@ Evidence rules:
 flashspread/
 ├── __init__.py                 # lazy public exports
 ├── config.py                   # immutable EngineConfig and dispatch policy
-├── simulator.py                # scalar public facade
-├── trajectory.py               # recorded scalar observables
+├── simulator.py                # one run: public facade
+├── ensemble.py                 # many runs: public facade
+├── trajectory.py               # recorded observables of one or many runs
 ├── graphs.py                   # public graph constructors
 ├── engines/
 │   ├── __init__.py             # scalar and ensemble factories
@@ -317,14 +370,16 @@ flashspread/
 │   ├── renewal.py              # renewal reference variants
 │   ├── renewal_fused.py        # fused scalar CUDA execution
 │   ├── renewal_fixed_step.py   # fixed-step SEIR, PyTorch and CUDA
+│   ├── _fixed_step_batch.py    # its GPU arrays, launches, and CUDA Graphs
+│   ├── _transmission.py        # the transmission rate over time and its integral
 │   └── ensemble.py             # reference/tiled shared-graph ensembles
-├── models/                     # SIS, SIR, SEIR, and hazard functions
+├── models/                     # SIS, SIR, SEIR, holding times, schedules, interventions
 └── core/
     ├── graph.py                # canonical GraphCSR
     ├── flash_neighbor.py       # CSR influence kernels
     ├── flash_markovian.py      # Markovian Triton kernels
     ├── flash_renewal_kernel.py # fused renewal kernels/finalizer
-    ├── flash_fixed_step_kernel.py # fixed-step dose and exposure kernels
+    ├── flash_fixed_step_kernel.py # fixed-step kernels
     ├── flash_ensemble*.py      # tiled ensemble kernels
     └── host_rng.py             # seed normalization and host streams
 

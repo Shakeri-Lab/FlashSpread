@@ -33,6 +33,7 @@ if _HAS_TRITON:
         rates_ptr,
         total_rate_ptr,
         max_rate_ptr,
+        infected_ptr,
         beta,
         recovery_rate,
         N,
@@ -65,17 +66,21 @@ if _HAS_TRITON:
         program = tl.program_id(0)
         tl.store(total_rate_ptr + program, tl.sum(rate, axis=0))
         tl.store(max_rate_ptr + program, tl.max(rate, axis=0))
+        infected = (state == STATE_I).to(tl.int32)
+        tl.store(infected_ptr + program, tl.sum(infected, axis=0))
 
     @triton.jit
     def _markov_reduce_rate_partials_kernel(
         input_sum_ptr,
         input_max_ptr,
+        input_infected_ptr,
         output_sum_ptr,
         output_max_ptr,
+        output_infected_ptr,
         N,
         BLOCK_SIZE: tl.constexpr,
     ):
-        """Reduce one fixed level of rate sum/max partials."""
+        """Reduce one fixed level of rate sum/max and infected-count partials."""
         program = tl.program_id(0)
         idx = program * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = idx < N
@@ -85,8 +90,10 @@ if _HAS_TRITON:
         partial_max = tl.load(input_max_ptr + idx, mask=mask, other=0.0).to(
             tl.float32
         )
+        infected = tl.load(input_infected_ptr + idx, mask=mask, other=0)
         tl.store(output_sum_ptr + program, tl.sum(partial_sum, axis=0))
         tl.store(output_max_ptr + program, tl.max(partial_max, axis=0))
+        tl.store(output_infected_ptr + program, tl.sum(infected, axis=0))
 
     @triton.jit
     def _markov_reduce_event_partials_kernel(
@@ -106,18 +113,28 @@ if _HAS_TRITON:
     def _markov_finalize_tau_kernel(
         total_rate_ptr,
         max_rate_ptr,
-        tau_ptr,
+        infected_ptr,
+        leap_ptr,
         elapsed_ptr,
         step_id_ptr,
-        target_events,
+        recovery_rate,
+        events_per_step,
+        events_per_infected,
         probability_scale,
         tau_min,
         tau_max,
         ACCUMULATE_TIME: tl.constexpr,
     ):
-        """Finalize Markov tau and reset the next step's reduction scalars."""
+        """Finalize a leap and reset the next step's reduction scalars.
+
+        Stores the three times that ``engines.markovian.choose_leap`` returns, which
+        states the rule.
+        """
         total_rate = tl.load(total_rate_ptr).to(tl.float32)
         max_rate = tl.load(max_rate_ptr).to(tl.float32)
+        infected = tl.load(infected_ptr).to(tl.float32)
+        sources = tl.maximum(infected, 1.0)
+        target_events = tl.minimum(events_per_step, events_per_infected * sources)
         expected_bound = tl.maximum(target_events / total_rate, tau_min)
         probability_bound = probability_scale / max_rate
         tau = tl.minimum(tl.minimum(expected_bound, probability_bound), tau_max)
@@ -145,16 +162,24 @@ if _HAS_TRITON:
         # Apply invalid last so the absorbing-state fallback cannot hide -inf
         # or a logically impossible negative aggregate.
         tau = tl.where(invalid, nan_value, tau)
-
         if ACCUMULATE_TIME:
-            elapsed = tl.load(elapsed_ptr).to(tl.float64)
             # Once one internal replay step fails, gate every later transition
             # in the same captured window as well.
+            elapsed = tl.load(elapsed_ptr).to(tl.float64)
             tau = tl.where(elapsed != elapsed, nan_value, tau)
-            tl.store(tau_ptr, tau)
-            tl.store(elapsed_ptr, elapsed + tau.to(tl.float64))
-        else:
-            tl.store(tau_ptr, tau)
+
+        recoveries = recovery_rate * tau
+        shedding = tl.where(
+            recoveries > 0.0, tau * (_event_probability(recoveries) / recoveries), tau
+        )
+        infections = tl.maximum(total_rate - recovery_rate * infected, 0.0) * shedding
+        growth = 1.0 + infections / sources
+        passed = tl.where(growth > 1.0, tau * (tl.log(growth) / (growth - 1.0)), tau)
+        tl.store(leap_ptr, tau)
+        tl.store(leap_ptr + 1, shedding)
+        tl.store(leap_ptr + 2, passed)
+        if ACCUMULATE_TIME:
+            tl.store(elapsed_ptr, elapsed + passed.to(tl.float64))
 
         step_id = tl.load(step_id_ptr).to(tl.int64) + 1
         tl.store(step_id_ptr, step_id)
@@ -171,7 +196,7 @@ if _HAS_TRITON:
         col_ind_ptr,
         weights_ptr,
         influence_ptr,
-        tau_ptr,
+        leap_ptr,
         rng_seed_ptr,
         step_id_ptr,
         event_count_ptr,
@@ -195,14 +220,17 @@ if _HAS_TRITON:
             mask=can_transition,
             other=0.0,
         ).to(tl.float32)
-        tau = tl.load(tau_ptr).to(tl.float32)
+        # The leap itself for recoveries, and the time that a source sheds for infections.
+        tau = tl.load(leap_ptr).to(tl.float32)
+        shedding = tl.load(leap_ptr + 1).to(tl.float32)
         valid_tau = (
             (tau == tau)
             & (tau > 0.0)
             & (tau <= 3.4028234663852886e38)
         )
-        safe_tau = tl.where(valid_tau, tau, 0.0)
-        probability = _event_probability(rate * safe_tau)
+        exposure = tl.where(state == STATE_S, shedding, tau)
+        safe_exposure = tl.where(valid_tau, exposure, 0.0)
+        probability = _event_probability(rate * safe_exposure)
         base_seed = tl.load(rng_seed_ptr)
         step_id = tl.load(step_id_ptr)
         key = _mix_rng_key(base_seed, step_id)

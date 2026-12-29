@@ -68,6 +68,9 @@ def reference_influence_csr(
     ).reshape(-1)
     if q_tensor.numel() == 0:
         raise ValueError("inducer_states must contain at least one state")
+    if graph_csr.num_edges == 0:  # segment_reduce of PyTorch 2.0 rejects empty input
+        shape = (states.numel(), q_tensor.numel())
+        return torch.zeros(shape, device=states.device).squeeze(1)
     degrees = (graph_csr.row_ptr[1:] - graph_csr.row_ptr[:-1]).to(torch.int64)
     neighbor_states = states[graph_csr.col_ind.to(torch.int64)]
     weights = (

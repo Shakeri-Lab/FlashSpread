@@ -1,9 +1,8 @@
 """
 FlashSpread: GPU-Accelerated Markovian and Non-Markovian Spreading Processes
 
-A unified framework for simulating stochastic spreading processes on complex
-networks, with a dual-engine architecture (sparse Markovian for SIS/SIR, fused
-dense renewal for age-dependent SEIR).
+Simulates stochastic spreading processes on complex networks: SEIR with
+realistic holding times, SIS and SIR, one run or many at a time.
 
 Quick start::
 
@@ -16,15 +15,15 @@ Quick start::
 
     print(traj.peak_infected, traj.final_attack_rate)
 
-``Simulator`` picks the right engine for the model. Power users can reach the
-full engine zoo directly via ``flashspread.engines``.
+``Simulator`` picks the right engine for the model, and ``Ensemble`` computes many
+runs together. Power users can reach the full engine zoo via ``flashspread.engines``.
 """
 
 from __future__ import annotations
 
 import importlib
 
-__version__ = "1.0.0"
+__version__ = "2.2.0"
 __author__ = "Heman Shakeri"
 __email__ = "hs9hd@virginia.edu"
 
@@ -37,8 +36,10 @@ __email__ = "hs9hd@virginia.edu"
 _LAZY_EXPORTS = {
     # Blessed simulation facade
     "Simulator": ("flashspread.simulator", "Simulator"),
+    "Ensemble": ("flashspread.ensemble", "Ensemble"),
     "EngineConfig": ("flashspread.config", "EngineConfig"),
     "Trajectory": ("flashspread.trajectory", "Trajectory"),
+    "Trajectories": ("flashspread.trajectory", "Trajectories"),
     # Blessed graph API
     "regular_graph": ("flashspread.graphs", "regular_graph"),
     "barabasi_albert": ("flashspread.graphs", "barabasi_albert"),
@@ -46,11 +47,22 @@ _LAZY_EXPORTS = {
     "geometric": ("flashspread.graphs", "geometric"),
     "from_edges": ("flashspread.graphs", "from_edges"),
     "from_csr": ("flashspread.graphs", "from_csr"),
+    "layers": ("flashspread.graphs", "layers"),
+    "LayeredGraph": ("flashspread.core.graph", "LayeredGraph"),
     "GraphCSR": ("flashspread.core.graph", "GraphCSR"),
     # Blessed models and utilities
     "SISModel": ("flashspread.models", "SISModel"),
     "SIRModel": ("flashspread.models", "SIRModel"),
     "SEIRModel": ("flashspread.models", "SEIRModel"),
+    "LogNormal": ("flashspread.models.holding_times", "LogNormal"),
+    "Gamma": ("flashspread.models.holding_times", "Gamma"),
+    "Weibull": ("flashspread.models.holding_times", "Weibull"),
+    "Exponential": ("flashspread.models.holding_times", "Exponential"),
+    "Fixed": ("flashspread.models.holding_times", "Fixed"),
+    "Empirical": ("flashspread.models.holding_times", "Empirical"),
+    "Schedule": ("flashspread.models.policies", "Schedule"),
+    "Vaccination": ("flashspread.models.policies", "Vaccination"),
+    "Isolation": ("flashspread.models.policies", "Isolation"),
     "check_env": ("flashspread.utils", "check_env"),
     "resolve_device": ("flashspread.utils", "resolve_device"),
     "seed_everything": ("flashspread.utils", "seed_everything"),
@@ -108,8 +120,10 @@ def __dir__() -> list[str]:
 __all__ = [
     # Simulation
     "Simulator",
+    "Ensemble",
     "EngineConfig",
     "Trajectory",
+    "Trajectories",
     # Graphs
     "regular_graph",
     "barabasi_albert",
@@ -117,12 +131,25 @@ __all__ = [
     "geometric",
     "from_edges",
     "from_csr",
+    "layers",
     "GraphCSR",
+    "LayeredGraph",
     "load_graph",
     # Models
     "SISModel",
     "SIRModel",
     "SEIRModel",
+    # Holding times
+    "LogNormal",
+    "Gamma",
+    "Weibull",
+    "Exponential",
+    "Fixed",
+    "Empirical",
+    # What changes during an epidemic
+    "Schedule",
+    "Vaccination",
+    "Isolation",
     # Environment / utilities
     "check_env",
     "resolve_device",

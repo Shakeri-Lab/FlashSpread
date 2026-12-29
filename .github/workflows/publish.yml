@@ -31,6 +31,11 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      # CI has no GPU. Somebody has to run the GPU tests on exactly this source and commit
+      # the record.
+      - name: Require a GPU record for this source
+        run: python3 experiments/gpu_release_check.py --verify
+
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
