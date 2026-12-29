@@ -217,6 +217,7 @@ class Ensemble:
                 engine.graph,
                 Process.of(engine),
                 self._batch_width(),
+                layer=engine._layer,
                 traversal=self._options["csr_strategy"],
                 window=window,
             )
@@ -257,9 +258,11 @@ class Ensemble:
 
     def _batch_width(self) -> int:
         """Number of runs to keep on the GPU at a time."""
+        layers = self._engine._transmission.layers
         free = torch.cuda.mem_get_info(self.device)[0]
         free += torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device)
-        most = min(_MAX_ENTRIES, int(_MEMORY_SHARE * free) // _BYTES_PER_ENTRY) // self.num_nodes
+        room = int(_MEMORY_SHARE * free) // (_BYTES_PER_ENTRY + 12 * (layers - 1))
+        most = min(_MAX_ENTRIES // layers, room) // self.num_nodes
         most = min(max(32, _BATCH_ENTRIES // self.num_nodes), max(1, most))
         if self.replicas <= most:
             return self.replicas

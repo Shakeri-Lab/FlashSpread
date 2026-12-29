@@ -559,6 +559,73 @@ def as_csr(graph, device: torch.device | str | None = None) -> GraphCSR:
     return csr if device is None else csr.to(device)
 
 
+class LayeredGraph:
+    """Several kinds of contacts among the same nodes, such as home and work.
+
+    ``SEIRModel(beta={"home": ..., "work": ...})`` gives each layer a transmission rate of its
+    own. Every other model sees all contacts as one graph.
+
+    Args:
+        layers: a graph for each name.
+    """
+
+    def __init__(self, layers: dict):
+        if not layers:
+            raise ValueError("a layered graph needs at least one layer")
+        self.names = tuple(layers)
+        graphs = [as_csr(graph) for graph in layers.values()]
+        first = graphs[0]
+        for name, graph in zip(self.names, graphs):
+            if graph.num_nodes != first.num_nodes or graph.device != first.device:
+                raise ValueError(f"layer {name!r} has other nodes or another device")
+        degrees = [(graph.row_ptr[1:] - graph.row_ptr[:-1]).to(torch.int64) for graph in graphs]
+        row_ptr = torch.zeros(first.num_nodes + 1, dtype=torch.int64, device=first.device)
+        torch.cumsum(sum(degrees), 0, out=row_ptr[1:])
+        num_edges = int(row_ptr[-1])
+        if num_edges > _INT32_MAX:
+            raise OverflowError("CSR shape exceeds the package's int32 index limit")
+        col_ind = torch.empty(num_edges, dtype=torch.int32, device=first.device)
+        #: The layer of each edge of :attr:`csr`, a position in :attr:`names`.
+        self.layer = torch.empty_like(col_ind)
+        weights = None
+        if any(graph.has_weights for graph in graphs):
+            weights = torch.ones(num_edges, device=first.device)
+        # In each row, the edges of one layer follow those of the layer before.
+        start = row_ptr[:-1].clone()
+        for number, (graph, degree) in enumerate(zip(graphs, degrees)):
+            shift = torch.repeat_interleave(start - graph.row_ptr[:-1], degree)
+            place = shift + torch.arange(graph.num_edges, device=first.device)
+            col_ind[place] = graph.col_ind
+            self.layer[place] = number
+            if graph.has_weights:
+                weights[place] = graph.weights_storage.to(torch.float32)
+            start += degree
+        #: All contacts as one graph.
+        self.csr = GraphCSR.from_csr(row_ptr, col_ind, weights=weights)
+
+    @property
+    def num_nodes(self) -> int:
+        """Number of nodes."""
+        return self.csr.num_nodes
+
+    @property
+    def num_edges(self) -> int:
+        """Number of directed contacts in all layers."""
+        return self.csr.num_edges
+
+    def to(self, device: torch.device | str) -> "LayeredGraph":
+        """Move the graph to a device."""
+        moved = object.__new__(LayeredGraph)
+        moved.names, moved.csr = self.names, self.csr.to(device)
+        moved.layer = self.layer.to(moved.csr.device)
+        return moved
+
+    def __repr__(self) -> str:
+        sizes = torch.bincount(self.layer, minlength=len(self.names)).tolist()
+        layers = ", ".join(f"{name}: {size}" for name, size in zip(self.names, sizes))
+        return f"LayeredGraph(N={self.num_nodes}, edges per layer: {layers})"
+
+
 def _no_edge_has_its_reverse(graph: GraphCSR, samples: int = 64) -> bool:
     """Whether none of up to ``samples`` evenly spaced edges has its reverse.
 

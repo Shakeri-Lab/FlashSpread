@@ -8,6 +8,9 @@ No result of 2.1 changes.
 
 - Exact SIR: `EngineConfig(stepping="fixed")`, `Ensemble(graph, SIRModel(...))`, and
   `SEIRModel(latent=Fixed(0))` solve for every infection time without the error of leaps.
+- Layers of contacts, such as home and work, with a transmission rate for each:
+  `layers(home=..., work=...)` and `SEIRModel(beta={"home": ..., "work": ...})`. Isolation can be
+  limited to some of them.
 
 ## 2.1.0 (not released yet)
 

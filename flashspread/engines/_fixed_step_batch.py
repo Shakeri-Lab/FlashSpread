@@ -41,6 +41,7 @@ class Process:
     transmission: Transmission
     laws: tuple[HoldingTime, HoldingTime]
     isolation: tuple[int, Isolation] | None
+    isolating: tuple[bool, ...]
     age_dependent: bool
     repeats: bool
     time_step: float
@@ -53,6 +54,7 @@ class Process:
             transmission=engine._transmission,
             laws=engine._laws,
             isolation=engine._isolation,
+            isolating=tuple(engine._isolating),
             age_dependent=engine._age_dependent,
             repeats=engine._repeats,
             time_step=engine._length,
@@ -70,6 +72,9 @@ class FixedStepBatch:
     hubs, nodes are therefore stored by falling number of sources, and each hub has a program
     of its own. ``numbers`` then holds the number of the node at each place, and ``places``
     the place of each node. Both are ``None`` if nodes are stored in their natural order.
+
+    ``layer`` is the layer of each edge if there are several. ``columns`` then holds
+    ``source * layers + layer``, and windows and doses have an entry for each such number.
     """
 
     def __init__(
@@ -78,6 +83,7 @@ class FixedStepBatch:
         process: Process,
         num_runs: int = 1,
         *,
+        layer: torch.Tensor | None = None,
         traversal: str = "auto",
         window: int = 0,
     ):
@@ -87,7 +93,7 @@ class FixedStepBatch:
         self.device, self.num_nodes = graph.row_ptr.device, graph.num_nodes
         self.num_entries = self.num_nodes * num_runs
         self._kernels = kernels
-        hubs = self._arrange_nodes(traversal)
+        hubs = self._arrange_nodes(traversal, layer)
         # Nodes per program, and edges and runs that it reads at a time.
         hub, others = ((1, 512, 1), (128, _LANES, 1)) if num_runs == 1 else (
             (1, 16, _TILED_RUNS), (32, 1, _TILED_RUNS)
@@ -97,13 +103,18 @@ class FixedStepBatch:
         at_once = _MAX_SOLVED_AT_ONCE_WITH_HUBS if hubs else _MAX_SOLVED_AT_ONCE
         self._listed = num_runs > 1 or self.num_entries > at_once
 
-        def entries(*shape, dtype=torch.float32) -> torch.Tensor:
-            return torch.empty((self.num_entries, *shape), device=self.device, dtype=dtype)
+        def entries(*shape, dtype=torch.float32, layers=1) -> torch.Tensor:
+            return torch.empty(
+                (self.num_entries * layers, *shape), device=self.device, dtype=dtype
+            )
 
         self.infected_at, self.latent, self.infectious = (entries() for _ in range(3))
         self.threshold = entries(dtype=torch.int32)
-        self._window = entries(3 if process.age_dependent else 2)
-        self._dose = entries(dtype=torch.float32 if graph.has_weights else torch.int32)
+        layers = process.transmission.layers
+        self._window = entries(3 if process.age_dependent else 2, layers=layers)
+        self._dose = entries(
+            dtype=torch.float32 if graph.has_weights else torch.int32, layers=layers
+        )
         self._list = entries(dtype=torch.int32) if self._listed else self._dose
         # In the last step: nodes put on the list, and nodes whose infection time has changed.
         # And if steps repeat, the passes over the present step.
@@ -138,7 +149,7 @@ class FixedStepBatch:
                 with torch.cuda.graph(self._captured):
                     self._launch_steps(window)
 
-    def _arrange_nodes(self, traversal: str) -> int:
+    def _arrange_nodes(self, traversal: str, layer: torch.Tensor | None) -> int:
         """Decide how nodes are stored. Returns the number of hubs, which come first."""
         graph = self.graph
         sources = graph.row_ptr[1:] - graph.row_ptr[:-1]
@@ -154,11 +165,19 @@ class FixedStepBatch:
                 order,
             )
             self.graph = GraphCSR.from_csr(row_ptr, col_ind, weights=weights)
+            if layer is not None:  # which takes the same way as a weight
+                _, _, layer = apply_permutation_to_graph(
+                    graph.row_ptr, graph.col_ind, layer.to(torch.float32), order
+                )
             self.numbers = order.to(torch.int32)
             self.places = torch.empty_like(self.numbers)
             self.places[order] = torch.arange(
                 graph.num_nodes, device=self.device, dtype=torch.int32
             )
+        self.columns = self.graph.col_ind
+        if layer is not None:
+            layers = self.process.transmission.layers
+            self.columns = self.columns * layers + layer.to(torch.int32)
         return hubs
 
     # ---- the start of a run ------------------------------------------------
@@ -281,24 +300,22 @@ class FixedStepBatch:
         from .renewal_fixed_step import vaccinated_thresholds
 
         self.infected_at.masked_fill_(self.infected_at > now, math.inf)
-        self.keep_remaining_thresholds(
-            now if self.process.age_dependent else self.process.transmission.integral(now)
-        )
+        self.keep_remaining_thresholds(now)
         columns = self.threshold.view(self.num_nodes, self.num_runs)
         chosen = None if chosen is None else chosen[:, None]
         for part, uniform in self._policy_uniforms(keys, index):
             columns[:, part] = vaccinated_thresholds(columns[:, part], uniform, policy, chosen)
         self.restart(now)
 
-    def keep_remaining_thresholds(self, until: float) -> None:
-        """Subtract from every threshold the dose received by a time in units of the windows.
+    def keep_remaining_thresholds(self, now: float) -> None:
+        """Subtract from every threshold the dose received by the time ``now``.
 
         Infections after that time must have been withdrawn. Steps must restart afterwards.
         """
         self._step.zero_()  # so that all windows are worked out again
         self._clock = (-1, self._clock[1])
         with torch.cuda.device(self.device):
-            self._launch_step(0, then="remain", until=until)
+            self._launch_step(0, then="remain", until=now)
 
     # ---- stepping ----------------------------------------------------------
     def _launch_steps(self, count: int) -> None:
@@ -348,13 +365,14 @@ class FixedStepBatch:
         """Whether the present infections, left to run their course, would cause another one."""
         if bool(self._counter[:2].any()):
             return True
-        self._launch_step(0, then="count", until=torch.finfo(torch.float32).max)
+        self._launch_step(0, then="count")
         return bool(self._counter[0])
 
-    def _launch_step(self, offset: int, then: str | None = None, until: float = 0.0) -> None:
+    def _launch_step(self, offset: int, then: str | None = None, until=None) -> None:
         """Launch the step ``offset`` steps ahead.
 
-        With ``then``, do only that with the doses received ``until`` a time.
+        With ``then``, do only that with the doses received ``until`` a time, or if none is
+        given, in the end.
         """
         process, graph, kernels = self.process, self.graph, self._kernels
         transmission, law = process.transmission, process.laws[1]
@@ -369,7 +387,9 @@ class FixedStepBatch:
             mu=hazard[0],
             sigma=hazard[1],
             schedule_ptr=transmission.table,
+            num_runs=self.num_runs,
             DEPTH=transmission.depth,
+            LAYERS=transmission.layers,
             HAS_WEIGHTS=graph.has_weights,
             AGE_DEPENDENT=process.age_dependent,
         )
@@ -381,24 +401,27 @@ class FixedStepBatch:
             infectious_ptr=self.infectious,
             isolated_ptr=self.isolated if process.isolation else self.latent,
             isolation_start=process.isolation[1].start if process.isolation else 0.0,
-            ISOLATION=process.isolation is not None,
+            ISOLATING=sum(
+                1 << layer
+                for layer, isolating in enumerate(process.isolating)
+                if process.isolation and isolating
+            ),
             window_ptr=self._window,
             dose_ptr=self._dose,
             num_entries=self.num_entries,
-            until=until,
-            UNTIL=then is not None,
+            until=0.0 if until is None else until,
+            UNTIL="" if then is None else "the end" if until is None else "a time",
             BLOCK_SIZE=_BLOCK,
             **clock,
         )
         edges = dict(
             row_ptr=graph.row_ptr,
-            source_ptr=graph.col_ind,
+            source_ptr=self.columns,
             weight_ptr=graph.weights_storage,
             window_ptr=self._window,
             threshold_ptr=self.threshold,
             infected_at_ptr=self.infected_at,
             list_ptr=self._list,
-            num_runs=self.num_runs,
             rate_unit=process.rate_unit,
             rate_scale=1.0 / process.rate_unit,
             REPEATS=process.repeats,

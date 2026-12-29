@@ -263,7 +263,8 @@ class SEIRModel:
 
         Args:
             beta: Infection rate per infected neighbor, a number or a
-                :class:`~flashspread.Schedule` over time.
+                :class:`~flashspread.Schedule` over time. For a graph with layers,
+                a dictionary with one of these for each layer.
             mean_ei: Mean incubation period (E->I).
             median_ei: Median incubation period.
             mean_ir: Mean infectious period (I->R).
@@ -292,11 +293,15 @@ class SEIRModel:
         if sum(isinstance(policy, Isolation) for policy in self.interventions) > 1:
             raise ValueError("a model can have one Isolation only")
 
-        if isinstance(beta, Schedule):
-            validate_fp32_control("beta", beta.largest, nonnegative=True)
-            self.beta = beta
+        def checked(beta):
+            largest = beta.largest if isinstance(beta, Schedule) else beta
+            largest = validate_fp32_control("beta", largest, nonnegative=True)
+            return beta if isinstance(beta, Schedule) else largest
+
+        if isinstance(beta, dict):
+            self.beta = {name: checked(rate) for name, rate in beta.items()}
         else:
-            self.beta = validate_fp32_control("beta", beta, nonnegative=True)
+            self.beta = checked(beta)
         self.mean_ei = validate_fp32_control(
             "mean_ei", mean_ei, positive=True
         )
@@ -380,7 +385,7 @@ class SEIRModel:
     def needs_fixed_steps(self) -> bool:
         """Whether the model has features that adaptive steps do not have."""
         return bool(
-            isinstance(self.beta, Schedule)
+            isinstance(self.beta, (Schedule, dict))
             or self._other_latent
             or self._other_infectious
             or self.interventions

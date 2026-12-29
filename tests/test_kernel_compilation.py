@@ -40,14 +40,15 @@ def _variants():
     yield "settle", kernels._fixed_step_settle_kernel, {}, False
     yield "count", kernels._fixed_step_count_kernel, dict(NODES=128, RUNS=1, TIMES=128), False
     yield "count, 8 runs", kernels._fixed_step_count_kernel, dict(NODES=16, RUNS=8, TIMES=32), False
-    modes = [(False, False, 0), (True, False, 0), (False, True, 0), (True, True, 0),
-             (False, False, 3), (True, False, 14)]
-    for weights, age, depth in modes:
-        mode = dict(HAS_WEIGHTS=weights, AGE_DEPENDENT=age, DEPTH=depth)
+    modes = [(False, False, 0, 1), (True, False, 0, 1), (False, True, 0, 1), (True, True, 0, 1),
+             (False, False, 3, 1), (True, False, 14, 1), (False, False, 4, 3), (True, False, 1, 2)]
+    for weights, age, depth, layers in modes:
+        mode = dict(HAS_WEIGHTS=weights, AGE_DEPENDENT=age, DEPTH=depth, LAYERS=layers)
         name = f"{'weights' if weights else 'unit weights'}{', age-dependent' if age else ''}"
-        name += f", depth {depth}" if depth else ""
-        for end in (False, True):
-            constants = dict(mode, UNTIL=end, ISOLATION=depth > 0, BLOCK_SIZE=1024)
+        name += f", depth {depth}, {layers} layers" if depth else ""
+        for end in ("", "a time", "the end"):
+            isolating = {0: 0, 1: 1, 3: 1, 4: 5, 14: 0}[depth]
+            constants = dict(mode, UNTIL=end, ISOLATING=isolating, BLOCK_SIZE=1024)
             yield f"commit, {name}, {end}", kernels._fixed_step_commit_kernel, constants, False
         shapes = ((128, 1, 1), (1, 512, 1), (32, 1, 32), (1, 16, 32))
         if weights or age or depth:

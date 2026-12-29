@@ -21,6 +21,10 @@ integral. The kernels look them up in a table of ``3 * 2**DEPTH`` fp32 numbers: 
 of the schedule starts, its rate, and the integral up to its start. ``DEPTH`` is zero for a
 constant rate.
 
+With several layers of contacts, a source has a window and a dose for each, one after the other,
+and the table is repeated for each layer. The source of an edge is given as
+``source * LAYERS + layer``, so adding up doses takes no more work than with one layer.
+
 Without a latent period, steps are repeated until no infection time changes. After each pass,
 ``_fixed_step_settle_kernel`` moves on to the next step if that is so.
 
@@ -53,6 +57,8 @@ MAX_DOSE = 256.0
 MAX_ROUNDS = 24
 #: Most passes over a step that is repeated.
 MAX_PASSES = 64
+#: Most layers of contacts.
+MAX_LAYERS = 8
 #: Threshold of nodes that cannot be infected.
 NEVER = 2**31 - 1
 
@@ -346,17 +352,19 @@ if _HAS_TRITON:
         until,
         isolation_start,
         num_entries,
+        num_runs,
         HAS_WEIGHTS: tl.constexpr,
         AGE_DEPENDENT: tl.constexpr,
         DEPTH: tl.constexpr,
-        ISOLATION: tl.constexpr,
+        LAYERS: tl.constexpr,
+        ISOLATING: tl.constexpr,
         UNTIL: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
         """When each source is infectious, and its dose by the end of the step.
 
-        With ``UNTIL``, the dose is that up to ``until`` instead, an integral of the
-        transmission rate or, for age-dependent transmission, a time.
+        With ``UNTIL``, the dose is that up to "a time" given by ``until``, or in "the end".
+        ``ISOLATING`` has a bit for each layer in which isolation ends transmission.
 
         A source whose dose before the step has changed is marked: its dose is stored with
         inverted bits as an integer, or with a minus sign as a floating-point number.
@@ -373,44 +381,62 @@ if _HAS_TRITON:
         before = _bound(tl.maximum(step - 2, 0), origin, time_step)
         recent = tl.where(step == 0, True, infected_at >= before)
         known = mask & recent & (infected_at < float("inf"))
-        begin = infected_at + tl.load(latent_ptr + entry, mask=known, other=0.0)
-        end = begin + tl.load(infectious_ptr + entry, mask=known, other=0.0)
-        if ISOLATION:
-            isolated = begin + tl.load(isolated_ptr + entry, mask=known, other=0.0)
-            end = tl.minimum(end, tl.maximum(isolated, isolation_start))
-        size: tl.constexpr = 3 if AGE_DEPENDENT else 2
-        window_ptr += entry * size
-        old_begin = tl.load(window_ptr, mask=mask, other=float("inf"))
-        old_end = tl.load(window_ptr + 1, mask=mask, other=float("inf"))
-        already = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
-        if AGE_DEPENDENT:
-            age = tl.minimum(end, origin) - begin
-            already = beta * _lognormal_cumulative_hazard(age, mu, sigma)
-            already = tl.where(known, already, 0.0)
-            old = tl.load(window_ptr + 2, mask=mask, other=0.0)
-            already = tl.where(recent, already, old)
-            tl.store(window_ptr + 2, already, mask=mask & recent)
-        else:
-            all_entries = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
-            begin, _ = _transmission(tl.maximum(begin, origin), beta, schedule_ptr, DEPTH)
-            end, _ = _transmission(tl.maximum(end, origin), beta, schedule_ptr, DEPTH)
-            start, _ = _transmission(all_entries + start, beta, schedule_ptr, DEPTH)
-            when, _ = _transmission(all_entries + when, beta, schedule_ptr, DEPTH)
-        begin = tl.where(recent, tl.where(known, begin, float("inf")), old_begin)
-        end = tl.where(recent, tl.where(known, end, float("inf")), old_end)
-        moved = mask & ((begin != old_begin) | (end != old_end))
-        tl.store(window_ptr, begin, mask=moved)
-        tl.store(window_ptr + 1, end, mask=moved)
+        turns = infected_at + tl.load(latent_ptr + entry, mask=known, other=0.0)
+        recovers = turns + tl.load(infectious_ptr + entry, mask=known, other=0.0)
+        isolates = recovers
+        if ISOLATING != 0:
+            isolates = turns + tl.load(isolated_ptr + entry, mask=known, other=0.0)
+            isolates = tl.minimum(recovers, tl.maximum(isolates, isolation_start))
+        all_entries = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+        start = all_entries + start
+        when = all_entries + when
+        if UNTIL == "a time":
+            when = all_entries + until
 
-        if UNTIL:
-            when = tl.zeros([BLOCK_SIZE], dtype=tl.float32) + until
-        dose = _emitted(begin, end, already, when, beta, mu, sigma, AGE_DEPENDENT)
-        marked = (begin != old_begin) & (tl.minimum(begin, old_begin) < start)
-        if HAS_WEIGHTS:
-            tl.store(dose_ptr + entry, tl.where(marked, -dose, dose), mask=mask)
-        else:
-            units = _to_units(dose)
-            tl.store(dose_ptr + entry, tl.where(marked, ~units, units), mask=mask)
+        size: tl.constexpr = 3 if AGE_DEPENDENT else 2
+        for layer in tl.static_range(LAYERS):
+            place = entry
+            if LAYERS > 1:
+                node = entry // num_runs
+                place = (node * LAYERS + layer) * num_runs + (entry - node * num_runs)
+            window = window_ptr + place * size
+            old_begin = tl.load(window, mask=mask, other=float("inf"))
+            old_end = tl.load(window + 1, mask=mask, other=float("inf"))
+            begin = turns
+            end = recovers
+            if (ISOLATING >> layer) % 2 == 1:
+                end = isolates
+            already = all_entries
+            first = start
+            last = when
+            if AGE_DEPENDENT:
+                age = tl.minimum(end, origin) - begin
+                already = beta * _lognormal_cumulative_hazard(age, mu, sigma)
+                already = tl.where(known, already, 0.0)
+                old = tl.load(window + 2, mask=mask, other=0.0)
+                already = tl.where(recent, already, old)
+                tl.store(window + 2, already, mask=mask & recent)
+            else:
+                table = schedule_ptr + layer * 3 * (1 << DEPTH)
+                begin, _ = _transmission(tl.maximum(begin, origin), beta, table, DEPTH)
+                end, _ = _transmission(tl.maximum(end, origin), beta, table, DEPTH)
+                first, _ = _transmission(first, beta, table, DEPTH)
+                last, _ = _transmission(last, beta, table, DEPTH)
+            begin = tl.where(recent, tl.where(known, begin, float("inf")), old_begin)
+            end = tl.where(recent, tl.where(known, end, float("inf")), old_end)
+            moved = mask & ((begin != old_begin) | (end != old_end))
+            tl.store(window, begin, mask=moved)
+            tl.store(window + 1, end, mask=moved)
+
+            if UNTIL == "the end":  # The largest number: susceptible nodes give nothing.
+                last = all_entries + _FP32_MAX
+            dose = _emitted(begin, end, already, last, beta, mu, sigma, AGE_DEPENDENT)
+            marked = (begin != old_begin) & (tl.minimum(begin, old_begin) < first)
+            if HAS_WEIGHTS:
+                tl.store(dose_ptr + place, tl.where(marked, -dose, dose), mask=mask)
+            else:
+                units = _to_units(dose)
+                tl.store(dose_ptr + place, tl.where(marked, ~units, units), mask=mask)
         if tl.program_id(0) == 0:
             tl.store(counter_ptr, 0)
             tl.store(counter_ptr + 1, 0)
@@ -426,11 +452,15 @@ if _HAS_TRITON:
         window_ptr,
         HAS_WEIGHTS: tl.constexpr,
         AGE_DEPENDENT: tl.constexpr,
+        LAYERS: tl.constexpr,
         NODES: tl.constexpr,
         EDGES: tl.constexpr,
         RUNS: tl.constexpr,
     ):
-        """Weights and windows of the next sources of each node, as ``[node, edge, run]``."""
+        """Weights and windows of the next sources of each node, as ``[node, edge, run]``.
+
+        And the layers of these edges, as ``[node, edge]``.
+        """
         lane = tl.arange(0, EDGES)
         here = lane[None, :] < left[:, None]
         position = position[:, None] + lane[None, :]
@@ -446,7 +476,7 @@ if _HAS_TRITON:
         already = tl.zeros([NODES, EDGES, RUNS], dtype=tl.float32)
         if AGE_DEPENDENT:
             already = tl.load(window_ptr + 2, mask=here, other=0.0)
-        return weight[:, :, None], begin, end, already
+        return weight[:, :, None], begin, end, already, source % LAYERS
 
     @triton.jit
     def _received(
@@ -457,23 +487,32 @@ if _HAS_TRITON:
         begin,
         end,
         already,
+        layer,
         beta,
         mu,
         sigma,
         rate_scale,
         HAS_WEIGHTS: tl.constexpr,
         AGE_DEPENDENT: tl.constexpr,
+        LAYERS: tl.constexpr,
     ):
         """Dose received from these sources by ``moment``, and the rate just before it.
 
-        ``scaled`` and ``present`` are what :func:`_transmission` gives for ``moment``.
+        ``scaled`` and ``present`` are what :func:`_transmission` gives for ``moment``, with
+        one more dimension in the middle if there are layers.
         """
         when = moment[:, None, :]
-        scaled = when if AGE_DEPENDENT else scaled[:, None, :]
+        if LAYERS == 1:
+            scaled = when if AGE_DEPENDENT else scaled[:, None, :]
+            rate = present[:, None, :]
+        else:  # Pick each edge's layer.
+            slots: tl.constexpr = 2 if LAYERS <= 2 else 4 if LAYERS <= 4 else 8
+            here = layer[:, :, None, None] == tl.arange(0, slots)[None, None, :, None]
+            scaled = tl.sum(tl.where(here, scaled[:, None, :, :], 0.0), axis=2)
+            rate = tl.sum(tl.where(here, present[:, None, :, :], 0.0), axis=2)
         dose = _emitted(begin, end, already, scaled, beta, mu, sigma, AGE_DEPENDENT)
         acting = (begin < scaled) & (end >= scaled)
-        if HAS_WEIGHTS or AGE_DEPENDENT:
-            rate = present[:, None, :]
+        if HAS_WEIGHTS or AGE_DEPENDENT or LAYERS > 1:
             if AGE_DEPENDENT:
                 rate = beta * _lognormal_hazard_triton(when - begin, mu, sigma)
             if HAS_WEIGHTS:
@@ -509,6 +548,7 @@ if _HAS_TRITON:
         HAS_WEIGHTS: tl.constexpr,
         AGE_DEPENDENT: tl.constexpr,
         DEPTH: tl.constexpr,
+        LAYERS: tl.constexpr,
         NODES: tl.constexpr,
         EDGES: tl.constexpr,
         RUNS: tl.constexpr,
@@ -518,14 +558,16 @@ if _HAS_TRITON:
         ``RenewalEngineFixedStep._solve`` does the same. The first ``EDGES`` sources of a
         node stay in registers between rounds.
         """
+        # Tiles need a power of two.
+        slots: tl.constexpr = 2 if LAYERS <= 2 else 4 if LAYERS <= 4 else 8
         tolerance = _tolerance(time_step, stop)
         earliest = back + tl.maximum(time_step * 2.0**-12, back * 2.0**-22)
         wanted = tl.max(unsolved.to(tl.int32), axis=1) > 0
         left = tl.where(wanted, degree, 0)
         most = tl.max(left, axis=0)
-        weight, begin, end, already = _load_sources(
+        weight, begin, end, already, layer = _load_sources(
             first, left, run, num_runs, source_ptr, weight_ptr, window_ptr,
-            HAS_WEIGHTS, AGE_DEPENDENT, NODES, EDGES, RUNS,
+            HAS_WEIGHTS, AGE_DEPENDENT, LAYERS, NODES, EDGES, RUNS,
         )
         moment = tl.zeros([NODES, RUNS], dtype=tl.float32) + stop
         low = tl.zeros([NODES, RUNS], dtype=tl.float32) + back
@@ -533,22 +575,28 @@ if _HAS_TRITON:
         rounds = 0
         busy = tl.max(wanted.to(tl.int32), axis=0)
         while (busy > 0) & (rounds < _MAX_ROUNDS):
-            scaled, present = _transmission(moment, beta, schedule_ptr, DEPTH)
+            if LAYERS == 1:
+                scaled, present = _transmission(moment, beta, schedule_ptr, DEPTH)
+            else:
+                each = moment[:, None, :] + tl.zeros([NODES, slots, RUNS], dtype=tl.float32)
+                table = tl.minimum(tl.arange(0, slots), LAYERS - 1) * (3 * (1 << DEPTH))
+                table = schedule_ptr + table[None, :, None]
+                scaled, present = _transmission(each, beta, table, DEPTH)
             received, count = _received(
-                moment, scaled, present, weight, begin, end, already, beta, mu, sigma,
-                rate_scale, HAS_WEIGHTS, AGE_DEPENDENT,
+                moment, scaled, present, weight, begin, end, already, layer, beta, mu, sigma,
+                rate_scale, HAS_WEIGHTS, AGE_DEPENDENT, LAYERS,
             )
             position = first + EDGES
             rest = left - EDGES
             more = most - EDGES
             while more > 0:
-                next_weight, next_begin, next_end, next_already = _load_sources(
+                next_weight, next_begin, next_end, next_already, next_layer = _load_sources(
                     position, rest, run, num_runs, source_ptr, weight_ptr, window_ptr,
-                    HAS_WEIGHTS, AGE_DEPENDENT, NODES, EDGES, RUNS,
+                    HAS_WEIGHTS, AGE_DEPENDENT, LAYERS, NODES, EDGES, RUNS,
                 )
                 next_received, next_count = _received(
                     moment, scaled, present, next_weight, next_begin, next_end, next_already,
-                    beta, mu, sigma, rate_scale, HAS_WEIGHTS, AGE_DEPENDENT,
+                    next_layer, beta, mu, sigma, rate_scale, HAS_WEIGHTS, AGE_DEPENDENT, LAYERS,
                 )
                 received += next_received
                 count += next_count
@@ -557,7 +605,7 @@ if _HAS_TRITON:
                 more -= EDGES
 
             gap = (threshold.to(tl.int64) - received).to(tl.float32) * _DOSE_UNIT
-            if HAS_WEIGHTS or AGE_DEPENDENT:
+            if HAS_WEIGHTS or AGE_DEPENDENT or LAYERS > 1:
                 rate = rate_unit * (count.to(tl.float32) * 2.0**-30)
             else:
                 rate = present * count.to(tl.float32)
@@ -604,6 +652,7 @@ if _HAS_TRITON:
         HAS_WEIGHTS: tl.constexpr,
         AGE_DEPENDENT: tl.constexpr,
         DEPTH: tl.constexpr,
+        LAYERS: tl.constexpr,
         REPEATS: tl.constexpr,
         THEN: tl.constexpr,
         NODES: tl.constexpr,
@@ -697,7 +746,7 @@ if _HAS_TRITON:
                         first, degree, run[None, None, :], solve, threshold, back, stop,
                         num_runs, source_ptr, weight_ptr, window_ptr, schedule_ptr, time_step,
                         beta, mu, sigma, rate_unit, rate_scale, HAS_WEIGHTS, AGE_DEPENDENT,
-                        DEPTH, NODES, EDGES, RUNS,
+                        DEPTH, LAYERS, NODES, EDGES, RUNS,
                     )
                     moment = _settled(moment, infected_at, time_step, stop, REPEATS)
                     tl.store(infected_at_ptr + entry, moment, mask=solve)
@@ -734,6 +783,7 @@ if _HAS_TRITON:
         HAS_WEIGHTS: tl.constexpr,
         AGE_DEPENDENT: tl.constexpr,
         DEPTH: tl.constexpr,
+        LAYERS: tl.constexpr,
         REPEATS: tl.constexpr,
         ENTRIES: tl.constexpr,
         EDGES: tl.constexpr,
@@ -762,7 +812,7 @@ if _HAS_TRITON:
                 first, degree, run[:, None, None], mask[:, None], threshold[:, None], back,
                 stop, num_runs, source_ptr, weight_ptr, window_ptr, schedule_ptr, time_step,
                 beta, mu, sigma, rate_unit, rate_scale, HAS_WEIGHTS, AGE_DEPENDENT, DEPTH,
-                ENTRIES, EDGES, 1,
+                LAYERS, ENTRIES, EDGES, 1,
             )
             moment = tl.reshape(moment, [ENTRIES])
             before = tl.load(infected_at_ptr + entry, mask=mask, other=0.0)

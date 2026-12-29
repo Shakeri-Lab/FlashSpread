@@ -40,6 +40,18 @@ FEATURES = {
         infectious=fs.Exponential(6.0),
         interventions=[fs.Vaccination(time=8.0, share=0.4, efficacy=0.7)],
     ),
+    "layers": dict(
+        beta={"work": 0.15 * WEEK * LOCKDOWN, "home": 0.11},
+        interventions=[
+            fs.Isolation(after=1.0, share=0.7, layers="work"),
+            fs.Vaccination(time=11.0, share=0.3, efficacy=0.6),
+        ],
+    ),
+    "layers without a latent period": dict(
+        beta={"home": 0.04, "work": 0.1 * LOCKDOWN},
+        latent=fs.Fixed(0.0),
+        infectious=fs.Weibull(6.0, shape=1.5),
+    ),
     "everything": dict(
         beta=0.15 * LOCKDOWN,
         latent=fs.Fixed(3.0),
@@ -58,6 +70,20 @@ def _model(**overrides):
     return fs.SEIRModel(**{"beta": 0.1, **laws, **overrides})
 
 
+def _split(contacts):
+    """Divide contacts between home, with nodes of nearby numbers, and work."""
+    number = np.arange(len(contacts))
+    near = np.abs(number[:, None] // 7 - number // 7) <= 2
+    near |= (number[:, None] + number) % 3 == 0
+    return {"home": np.where(near, contacts, 0.0), "work": np.where(near, 0.0, contacts)}
+
+
+def _contact_graph(contacts, name):
+    if isinstance(FEATURES[name].get("beta"), dict):
+        return fs.layers(**{layer: _graph(part) for layer, part in _split(contacts).items()})
+    return _graph(contacts)
+
+
 def _exact_infection_times(contacts, engine, until):
     """Solve event by event for the random numbers of an engine at time zero.
 
@@ -65,6 +91,10 @@ def _exact_infection_times(contacts, engine, until):
     follows from a division. An independent account of every feature.
     """
     n, model = len(contacts), engine.model
+    betas, layers = {"all": model.beta}, {"all": contacts}
+    if isinstance(model.beta, dict):
+        betas, layers = model.beta, _split(contacts)
+    isolated_layers = set(betas)
     infected = engine._infected_at.double().numpy().copy()
     threshold = engine._threshold.double().numpy() / DOSE_UNITS
     latent, period = engine._latent.double().numpy(), engine._infectious.double().numpy()
@@ -73,16 +103,20 @@ def _exact_infection_times(contacts, engine, until):
         uniform = engine._policy_uniform(index).numpy()
         if isinstance(policy, fs.Isolation):
             isolation_start = policy.start
+            isolated_layers = set(policy.layers or betas)
             sheds_for = np.where(uniform < policy.share, policy.after, np.inf)
         else:
             allowed = np.ones(n, bool)
             if policy.nodes is not None:
                 allowed = np.isin(np.arange(n), policy.nodes)
             vaccinations.append((policy.time, policy, uniform, allowed))
-    starts, rates = np.zeros(1), np.array([model.beta])
-    if isinstance(model.beta, fs.Schedule):
-        starts, rates, _ = model.beta.segments(1 << 14)
-        changes = starts[starts < until].astype(float).tolist()
+    segments = {}
+    for layer, beta in betas.items():
+        segments[layer] = np.zeros(1), np.array([beta])
+        if isinstance(beta, fs.Schedule):
+            segments[layer] = beta.segments(1 << 14)[:2]
+            starts = segments[layer][0]
+            changes += starts[starts < until].astype(float).tolist()
     vaccinations.sort(key=lambda item: item[0])
 
     dose, now = np.zeros(n), 0.0
@@ -95,13 +129,18 @@ def _exact_infection_times(contacts, engine, until):
                 protection[allowed & (uniform < policy.share * policy.efficacy)] = 0.0
         begin = infected + latent
         end = np.minimum(begin + period, np.maximum(begin + sheds_for, isolation_start))
-        beta = rates[np.searchsorted(starts, now, side="right") - 1]
-        rate = protection * beta * (contacts @ ((begin <= now) & (now < end)))
+        rate = np.zeros(n)
+        for layer, (starts, rates) in segments.items():
+            beta = rates[np.searchsorted(starts, now, side="right") - 1]
+            stops = end if layer in isolated_layers else begin + period
+            rate += protection * beta * (layers[layer] @ ((begin <= now) & (now < stops)))
         at_risk = np.isinf(infected) & (rate > 0)
         reached = np.full(n, np.inf)
         reached[at_risk] = now + (threshold - dose)[at_risk] / rate[at_risk]
         node = int(reached.argmin())
-        others = np.concatenate([begin, end, changes, [item[0] for item in vaccinations], [until]])
+        others = np.concatenate(
+            [begin, end, begin + period, changes, [item[0] for item in vaccinations], [until]]
+        )
         upcoming = min(reached[node], others[others > now].min())
         dose += rate * (upcoming - now)
         now = upcoming
@@ -115,7 +154,8 @@ def _exact_infection_times(contacts, engine, until):
 def test_infection_times_are_those_of_the_exact_solution(name, weighted):
     n = 400
     contacts = _contacts(n) if weighted else (_contacts(n) > 0).astype(float)
-    engine = RenewalEngineFixedStep(_graph(contacts), _model(**FEATURES[name]), seed=6)
+    graph = _contact_graph(contacts, name)
+    engine = RenewalEngineFixedStep(graph, _model(**FEATURES[name]), seed=6)
     engine.seed_infection(12)
     exact = _exact_infection_times(contacts, engine, 45.0)
     plain = RenewalEngineFixedStep(_graph(contacts), _model(), seed=6)
@@ -135,7 +175,7 @@ def test_infection_times_are_those_of_the_exact_solution(name, weighted):
     assert np.median(error) < 1e-4
     assert (error > 0.01).mean() < 0.02
     # A run in one go gives the same bits.
-    again = RenewalEngineFixedStep(_graph(contacts), _model(**FEATURES[name]), seed=6)
+    again = RenewalEngineFixedStep(graph, _model(**FEATURES[name]), seed=6)
     again.seed_infection(12)
     again.simulate_until(45.0)
     assert torch.equal(again.infected_at, engine.infected_at)
@@ -243,9 +283,8 @@ def test_default_step_follows_the_latent_period():
 
 
 def test_only_fixed_steps_have_these_features():
-    graph = _graph(_contacts(150))
-    for features in FEATURES.values():
-        model = _model(**features)
+    for name, features in FEATURES.items():
+        graph, model = _contact_graph(_contacts(150), name), _model(**features)
         assert model.needs_fixed_steps
         fs.Simulator(graph, model, device="cpu").seed_infection(2).run(until=3.0)
         for config in (fs.EngineConfig(stepping="adaptive"), fs.EngineConfig(epsilon=0.02)):
@@ -274,6 +313,55 @@ def test_only_fixed_steps_have_these_features():
     for bad in (dict(share=1.2), dict(share=0.5, efficacy=-0.1), dict(share=0.5, time=-1.0)):
         with pytest.raises(ValueError):
             fs.Vaccination(**{"time": 1.0, **bad})
+
+
+def test_layered_graphs():
+    contacts = _contacts(80)
+    parts = _split(contacts)
+    graph = fs.layers(**{name: _graph(part) for name, part in parts.items()})
+    assert graph.names == ("home", "work") and graph.num_nodes == 80
+    assert graph.num_edges == np.count_nonzero(contacts)
+    row = np.repeat(np.arange(80), np.diff(graph.csr.row_ptr.numpy()))
+    for number, part in enumerate(parts.values()):
+        dense, chosen = np.zeros((80, 80)), graph.layer.numpy() == number
+        dense[row[chosen], graph.csr.col_ind.numpy()[chosen]] = graph.csr.weights.numpy()[chosen]
+        np.testing.assert_array_equal(dense, part.astype(np.float32))
+    assert f"home: {np.count_nonzero(parts['home'])}" in repr(graph)
+
+    def times(graph, beta, **features):
+        engine = RenewalEngineFixedStep(graph, _model(beta=beta, **features), seed=1)
+        engine.seed_infection(6)
+        engine.simulate_until(40.0)
+        return engine.infected_at
+
+    # With one rate, layers are nothing but one graph with all contacts.
+    single = times(_graph(contacts), 0.1)
+    assert torch.equal(times(graph, 0.1), single)
+    layered = times(graph, {"home": 0.1, "work": 0.1})
+    torch.testing.assert_close(layered, single, rtol=1e-4, atol=1e-3)
+    # A layer without transmission is as good as none.
+    torch.testing.assert_close(
+        times(graph, {"work": 0.0, "home": 0.1}), times(_graph(parts["home"]), 0.1),
+        rtol=1e-4, atol=1e-3,
+    )
+    # Other models see one graph too.
+    fs.Simulator(graph, fs.SISModel(), device="cpu", seed=1).seed_infection(3).run(until=2.0)
+
+    for bad in (
+        lambda: times(_graph(contacts), {"home": 0.1, "work": 0.1}),
+        lambda: times(graph, {"home": 0.1}),
+        lambda: times(graph, {"home": 0.1, "school": 0.1}),
+        lambda: times(graph, {"home": 0.1, "work": -0.1}),
+        lambda: times(graph, 0.1, interventions=[fs.Isolation(1.0, layers=["work"])]),
+        lambda: times(
+            fs.layers(**{f"l{i}": _graph(contacts) for i in range(9)}),
+            {f"l{i}": 0.1 for i in range(9)},
+        ),
+        lambda: fs.layers(),
+        lambda: fs.layers(home=_graph(parts["home"]), work=_graph(_contacts(20))),
+    ):
+        with pytest.raises(ValueError):
+            bad()
 
 
 def test_node_factors_are_edge_weights():
@@ -365,15 +453,15 @@ import torch
 import flashspread as fs
 from flashspread.engines import RenewalEngineFixedStep, RenewalEngineFixedStepFused
 from flashspread.engines import _fixed_step_batch as batch
-from tests.test_features import FEATURES, _model
-from tests.test_fixed_step import _contacts, _graph
+from tests.test_features import FEATURES, _contact_graph, _model
+from tests.test_fixed_step import _contacts
 
 torch.cuda.device = contextlib.nullcontext  # the interpreter works on host tensors
 batch._LIST_PROGRAMS, batch._HUB, batch._ENTRIES_PER_CHECK = 2, 12, 1
 batch._MAX_SOLVED_AT_ONCE_WITH_HUBS = {at_once}
 contacts = _contacts(70)
 for weighted in {weighted}:
-    graph = _graph(contacts if weighted else (contacts > 0).astype(float))
+    graph = _contact_graph(contacts if weighted else (contacts > 0).astype(float), "{name}")
     model = _model(**dict(FEATURES["{name}"]))
     reference = RenewalEngineFixedStep(graph, model, seed=11)
     kernels = RenewalEngineFixedStepFused(graph, model, device="cpu", seed=11, csr_strategy="degree")
@@ -421,7 +509,7 @@ def test_kernels_give_the_bits_of_the_reference(name):
 @pytest.mark.parametrize("name", FEATURES)
 def test_a_gpu_gives_the_bits_of_a_cpu(name, weighted):
     contacts = _contacts(2_000)
-    graph = _graph(contacts if weighted else (contacts > 0).astype(float))
+    graph = _contact_graph(contacts if weighted else (contacts > 0).astype(float), name)
     model = _model(**FEATURES[name])
     results = []
     for device in ("cpu", "cuda"):

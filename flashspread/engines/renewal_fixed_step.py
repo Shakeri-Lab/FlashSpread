@@ -31,6 +31,10 @@ of the integral of ``beta``, which :class:`Transmission` looks up. Isolation end
 source sheds. A vaccination stops the steps at its time, subtracts from each threshold the dose
 received so far, changes what is left, and starts the steps anew.
 
+**Layers.** If a graph has several kinds of contacts with rates of their own, a source has a
+window and a dose for each. They are stored one after the other, and ``_columns`` holds the
+number ``source * layers + layer`` for each edge.
+
 **Arithmetic.** The dose along each edge is rounded to a multiple of ``2**-22``. Doses are
 then summed as integers, so the order of the edges does not matter. Everything else is made
 of single fp32 operations rounded as IEEE 754 prescribes. For constant transmission, every
@@ -44,7 +48,7 @@ import math
 import numpy as np
 import torch
 
-from ..core.graph import GraphCSR, as_csr
+from ..core.graph import GraphCSR, LayeredGraph, as_csr
 from ..core.host_rng import (
     FIXED_STEP_DOMAIN,
     INITIAL_CONDITION_DOMAIN,
@@ -80,6 +84,8 @@ MAX_ROUNDS = 24
 #: Most passes over a step that is repeated. A pass settles at least the next infection of
 #: each chain, and chains within a step are short.
 MAX_PASSES = 64
+#: Most layers of contacts.
+MAX_LAYERS = 8
 #: Threshold of nodes that cannot be infected.
 NEVER = 2**31 - 1
 
@@ -255,7 +261,8 @@ class RenewalEngineFixedStep:
         self._repeats = model.latent == Fixed(0.0)
         self._age_dependent = model.transmission_mode == "age_dependent"
         if self._age_dependent and (
-            isinstance(model.beta, Schedule) or not isinstance(model.infectious, LogNormal)
+            isinstance(model.beta, (Schedule, dict))
+            or not isinstance(model.infectious, LogNormal)
         ):
             raise ValueError(
                 "age-dependent transmission needs a constant beta and a log-normal infectious "
@@ -278,9 +285,7 @@ class RenewalEngineFixedStep:
         self.num_nodes = self.graph.num_nodes
         if self.num_nodes <= 0:
             raise ValueError(f"{type(self).__name__} requires a non-empty graph")
-        if not isinstance(model.beta, Schedule):
-            validate_fp32_control("model.beta", float(model.beta), nonnegative=True)
-        self._transmission = Transmission(model.beta, self.device)
+        self._transmission = Transmission(self._set_layers(graph, model.beta), self.device)
         if time_step is None:
             time_step = default_time_step(model)
         self._time_step = validate_fp32_control("time_step", time_step, positive=True)
@@ -290,9 +295,39 @@ class RenewalEngineFixedStep:
         self._allocate()
         self.reset()
 
+    def _set_layers(self, graph, beta) -> list:
+        """Work out which layer each edge belongs to. Returns the rate of each layer."""
+        self._layer = None
+        names = list(beta) if isinstance(beta, dict) else [None]
+        rates = [beta]
+        if isinstance(beta, dict):
+            if not isinstance(graph, LayeredGraph) or set(names) != set(graph.names):
+                raise ValueError(
+                    f"beta names the layers {names}, so the graph needs exactly these layers"
+                )
+            names, rates = graph.names, [beta[name] for name in graph.names]
+            if len(names) > 1:
+                self._layer = graph.layer.to(self.device)
+        if len(names) > MAX_LAYERS:
+            raise ValueError(f"beta can have at most {MAX_LAYERS} layers, got {len(names)}")
+        if self.num_nodes * len(names) > 2**30:
+            raise OverflowError("too many nodes times layers for int32 numbers")
+        chosen = self._isolation[1].layers if self._isolation else None
+        if chosen is not None and not set(chosen) <= set(names):
+            raise ValueError(f"isolation names the layers {list(chosen)}, but beta {names}")
+        #: Whether isolation ends transmission, for each layer.
+        self._isolating = [chosen is None or name in chosen for name in names]
+        for rate in rates:
+            if not isinstance(rate, Schedule):
+                validate_fp32_control("model.beta", float(rate), nonnegative=True)
+        return rates
+
     def _allocate(self) -> None:
         """Make room for what is stored about each node."""
         self._contacts = self.graph
+        self._columns = self.graph.col_ind
+        if self._layer is not None:
+            self._columns = self._columns * self._transmission.layers + self._layer
 
         def per_node(dtype=torch.float32) -> torch.Tensor:
             return torch.empty(self.num_nodes, device=self.device, dtype=dtype)
@@ -601,9 +636,12 @@ class RenewalEngineFixedStep:
         # Commit. The dose by the start of the step has changed for nodes that moved into or
         # out of the previous step. Their neighbors may have been infected at another time.
         moved, window = self._moved, self._windows(self._moved)
-        begin, before = window[:, 0], self._window[self._moved, 0]
-        changed = (begin != before) & (torch.minimum(begin, before) < self._scale_time(start))
-        self._window[moved] = window
+        sources = self._in_layers(moved)
+        begin, before = window[:, 0], self._window[sources, 0]
+        limit = self._scale_time(start)
+        limit = limit.repeat(moved.numel()) if limit.dim() else limit
+        changed = (begin != before) & (torch.minimum(begin, before) < limit)
+        self._window[sources] = window
 
         # Screen.
         nodes = torch.nonzero(self._infected_at > start).squeeze(1)
@@ -612,7 +650,7 @@ class RenewalEngineFixedStep:
         lost = lost[torch.isfinite(self._infected_at[lost])] if self._repeats else lost[:0]
         nodes = nodes[reached]
         again = moved[(self._infected_at[moved] > back) & (self._infected_at[moved] <= start)]
-        again = again[self._have_source_in(moved[changed], again)]
+        again = again[self._have_source_in(sources[changed], again)]
         reached = self._reaches_threshold(stop, again)
         # What looked like an infection may no longer reach the threshold.
         lost = torch.cat((lost, again[~reached]))
@@ -675,6 +713,13 @@ class RenewalEngineFixedStep:
         return solution.clamp(earliest, stop)
 
     # ---- transmission ------------------------------------------------------
+    def _in_layers(self, nodes: torch.Tensor) -> torch.Tensor:
+        """The numbers that stand for these nodes in each layer."""
+        layers = self._transmission.layers
+        if layers == 1:
+            return nodes
+        return (nodes[:, None] * layers + torch.arange(layers, device=self.device)).reshape(-1)
+
     def _windows(self, nodes: torch.Tensor | None = None) -> torch.Tensor:
         """When each source starts and stops being infectious, as ``_emitted`` needs it.
 
@@ -684,20 +729,30 @@ class RenewalEngineFixedStep:
         """
         chosen = slice(None) if nodes is None else nodes
         begin = self._infected_at[chosen] + self._latent[chosen]
-        end = begin + self._infectious[chosen]
+        end = whole = begin + self._infectious[chosen]
         if self._isolation:
             isolated = begin + self._isolated[chosen]
             end = torch.minimum(end, isolated.clamp_min(self._isolation[1].start))
+        if self._transmission.layers > 1:
+            ends = [end if isolating else whole for isolating in self._isolating]
+            end = torch.stack(ends, dim=1).reshape(-1)
+            begin = begin.repeat_interleave(len(ends))
         if self._age_dependent:
             already = self._hazard_dose(end.clamp(max=self._origin) - begin)
             return torch.stack((begin, end, already), dim=1)
         window = torch.stack((begin, end), dim=1).clamp_min_(self._origin)
-        finite = torch.isfinite(window)
-        return torch.where(finite, self._scale_time(window), window)
+        scaled = self._scale_time(window)
+        layers = self._transmission.layers
+        if layers > 1:  # Each row is about one layer, but has been scaled for all.
+            layer = torch.arange(window.shape[0], device=self.device) % layers
+            scaled = scaled[torch.arange(window.shape[0], device=self.device), :, layer]
+        return torch.where(torch.isfinite(window), scaled, window)
 
-    def _scale_time(self, when):
-        """``when`` in the units of :meth:`_windows`."""
-        return when if self._age_dependent else self._transmission.integral(when)
+    def _scale_time(self, when) -> torch.Tensor:
+        """``when`` in the units of :meth:`_windows`, for each layer if there are several."""
+        if not isinstance(when, torch.Tensor):
+            when = torch.tensor(when, dtype=torch.float32, device=self.device)
+        return when if self._age_dependent else self._transmission(when)[0]
 
     def _hazard_dose(self, age: torch.Tensor) -> torch.Tensor:
         """``beta`` times the cumulative I-to-R hazard at ``age``."""
@@ -714,10 +769,8 @@ class RenewalEngineFixedStep:
         begin, until = window[:, 0], window[:, 1]
         if scaled is None:  # The largest number, not infinity: susceptible nodes give nothing.
             until = until.clamp(max=torch.finfo(torch.float32).max)
-        elif isinstance(scaled, torch.Tensor):
-            until = torch.minimum(until, scaled)
         else:
-            until = until.clamp(max=scaled)
+            until = torch.minimum(until, scaled)
         if self._age_dependent:
             return (self._hazard_dose(until - begin) - window[:, 2]).clamp_min_(0.0)
         return (until - begin).clamp_min_(0.0)
@@ -727,21 +780,24 @@ class RenewalEngineFixedStep:
 
         In integer units.
         """
-        dose = self._emitted(self._window, None if when is None else self._scale_time(when))
+        scaled = None if when is None else self._scale_time(when)
+        if scaled is not None and scaled.dim():
+            scaled = scaled.repeat(self.num_nodes)
+        dose = self._emitted(self._window, scaled)
         weights = self._contacts.weights_storage if self._contacts.has_weights else None
         if weights is None:
             dose = _to_units(dose)
         if nodes is not None and 4 * nodes.numel() < self.num_nodes:
             row, edges = self._incoming(nodes)
-            units = dose[self._contacts.col_ind[edges]]
+            units = dose[self._columns[edges]]
             if weights is not None:
                 units = _to_units(weights[edges] * units)
             return units.new_zeros(nodes.numel()).index_add_(0, row, units)
         # Sums of integers stay exact in fp64, for which PyTorch has a fast reduction.
         if weights is None:
-            units = dose.to(torch.float64).index_select(0, self._contacts.col_ind)
+            units = dose.to(torch.float64).index_select(0, self._columns)
         else:
-            units = _to_units(weights * dose.index_select(0, self._contacts.col_ind))
+            units = _to_units(weights * dose.index_select(0, self._columns))
         received = _sum_per_row(self._contacts, units.to(torch.float64)).to(torch.int64)
         return received if nodes is None else received[nodes]
 
@@ -755,24 +811,26 @@ class RenewalEngineFixedStep:
 
     def _have_source_in(self, sources: torch.Tensor, nodes: torch.Tensor) -> torch.Tensor:
         """Whether each of ``nodes`` has at least one of its sources in ``sources``."""
-        marked = torch.zeros(self.num_nodes, dtype=torch.int32, device=self.device)
+        marked = torch.zeros(self._window.shape[0], dtype=torch.int32, device=self.device)
         marked[sources] = 1
         row, edges = self._incoming(nodes)
         found = marked.new_zeros(nodes.numel())
-        return found.index_add_(0, row, marked[self._contacts.col_ind[edges]]) > 0
+        return found.index_add_(0, row, marked[self._columns[edges]]) > 0
 
     def _sources(self, nodes: torch.Tensor):
         """What :meth:`_receive` needs to know about the edges into ``nodes``."""
         row, edges = self._incoming(nodes)
         graph = self._contacts
         weight = graph.weights_storage[edges] if graph.has_weights else None
-        return nodes.numel(), row, self._window[graph.col_ind[edges]], weight
+        return nodes.numel(), row, self._columns[edges], self._window[self._columns[edges]], weight
 
     def _receive(self, sources, when: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Dose in integer units received by each node by its own time, and its rate."""
-        count, row, window, weight = sources
-        scaled = self._scale_time(when)[row]
-        beta = self._transmission.rate(when)
+        count, row, column, window, weight = sources
+        layers = self._transmission.layers
+        scaled, beta = self._transmission(when)
+        place = (row, column % layers) if layers > 1 else row
+        scaled = when[row] if self._age_dependent else scaled[place]
 
         def total(units: torch.Tensor) -> torch.Tensor:
             return units.new_zeros(count).index_add_(0, row, units)
@@ -780,9 +838,9 @@ class RenewalEngineFixedStep:
         dose = self._emitted(window, scaled)
         received = total(_to_units(dose if weight is None else weight * dose))
         acting = (window[:, 0] < scaled) & (window[:, 1] >= scaled)
-        if weight is None and not self._age_dependent:
+        if weight is None and not self._age_dependent and layers == 1:
             return received, beta * total(acting.to(torch.int32)).to(torch.float32)
-        rate = beta[row] if isinstance(beta, torch.Tensor) else torch.full_like(scaled, beta)
+        rate = beta[place] if isinstance(beta, torch.Tensor) else torch.full_like(scaled, beta)
         if self._age_dependent:
             age = (scaled - window[:, 0]).clamp_min(1e-10)
             rate *= lognormal_hazard_stable(age, self._laws[1].mu, self._laws[1].sigma)
@@ -947,6 +1005,7 @@ class RenewalEngineFixedStepFused(RenewalEngineFixedStep):
         self._batch = batch = FixedStepBatch(
             self.graph,
             Process.of(self),
+            layer=self._layer,
             traversal=self.csr_strategy,
             window=self.steps_per_launch if self._use_cuda_graph else 0,
         )
@@ -954,6 +1013,7 @@ class RenewalEngineFixedStepFused(RenewalEngineFixedStep):
         self._latent, self._infectious = batch.latent, batch.infectious
         self._isolated = batch.isolated
         self._contacts, self._numbers, self._places = batch.graph, batch.numbers, batch.places
+        self._columns = batch.columns
         self.csr_strategy = "thread" if self._numbers is None else "degree"
 
     def _start_over(self) -> None:
@@ -965,7 +1025,7 @@ class RenewalEngineFixedStepFused(RenewalEngineFixedStep):
         self._untouched = False
 
     def _keep_remaining_thresholds(self) -> None:
-        self._batch.keep_remaining_thresholds(self._scale_time(self._clock()))
+        self._batch.keep_remaining_thresholds(self._clock())
 
     def _seed_nodes(self, first: int, count: int, state: int) -> None:
         if self._now == 0.0 and self._untouched:

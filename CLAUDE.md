@@ -57,6 +57,7 @@ Rules for public API work:
 - Graph indices and weights are immutable while an engine is bound. Use
   `graph.with_weights(...)` and construct a new engine for changed weights.
 - Engines accept a `GraphCSR` directly or a wrapper whose `.csr` is a `GraphCSR`.
+  `LayeredGraph` is such a wrapper, and also knows the layer of each edge.
 
 ### Markovian SIS/SIR
 
@@ -131,6 +132,9 @@ rule. The README and `results/gpu_review_check/` have the accuracy and timings b
   more than the solver's tolerance. Keep the old time then: the solver starts at the end of
   the step, so later sources still nudge its result, and passes would never settle otherwise.
   `SIRModel` becomes such an SEIR model in `config.as_fixed_step_model`.
+- With layers of contacts, a source has a window and a dose per layer, and `_columns` holds
+  `source * layers + layer` for each edge. The screen kernel therefore needs no change. Tiles
+  must have a power of two of entries, so the solver rounds the number of layers up.
 - Only fixed steps have these features. `SEIRModel.prepare`, which every adaptive engine calls,
   raises if the model has any.
 - The Triton interpreter accepts code that the compiler rejects.

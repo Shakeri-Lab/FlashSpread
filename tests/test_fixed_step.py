@@ -452,7 +452,7 @@ def test_guards():
     class Custom(fs.SEIRModel):
         pass
 
-    for model in (Custom(), fs.SIRModel()):
+    for model in (Custom(), fs.SISModel()):
         with pytest.raises(TypeError, match="built-in SEIRModel"):
             RenewalEngineFixedStep(graph, model)
     for time_step in (0.0, -1.0, math.nan, math.inf):
@@ -732,7 +732,7 @@ def test_config_rejects_unsupported_models_and_devices():
     class Custom(fs.SEIRModel):
         pass
 
-    for model in (Custom(), fs.SIRModel(), fs.SISModel()):
+    for model in (Custom(), fs.SISModel()):
         with pytest.raises(TypeError, match="built-in SEIRModel"):
             _plan("cpu", model=model)
         with pytest.raises(TypeError, match="built-in SEIRModel"):

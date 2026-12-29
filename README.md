@@ -15,8 +15,9 @@ in version 2 and how to move from version 1.
   device, owns reproducible random streams, and records a `Trajectory`.
 - **Fixed steps for SEIR.** The built-in SEIR model runs in long equal steps. It solves for
   the time of every infection within them and keeps the event times of every node.
-- **Schedules, vaccines, isolation.** Transmission can change over time, holding times can
-  follow any law, and interventions apply to random or chosen nodes.
+- **Schedules, layers, vaccines, isolation.** Transmission can change over time and differ
+  between kinds of contacts, holding times can follow any law, and interventions apply to random
+  or chosen nodes.
 - **Current-rate adaptive execution.** With adaptive steps, susceptible CSR traversal,
   log-normal hazard evaluation, and compact rate-bound partials are fused; device
   reductions and a finalizer select the current step's `tau`, then a transition kernel
@@ -269,6 +270,20 @@ A leaky vaccine lowers the rate of infection of every vaccinated node by `effica
 `leaky=False` it protects fully with that probability. Isolated nodes stop infecting others but
 count as infectious until they recover. With the same seed, a run with and one without an
 intervention share all random numbers, so ensembles can be compared run by run.
+
+Different kinds of contacts can have transmission rates of their own. Here a lockdown closes
+workplaces, while people keep infecting each other at home:
+
+```python
+home = fs.regular_graph(5_000, degree=4, seed=0, algorithm="circulant")
+work = fs.regular_graph(5_000, degree=10, seed=1)
+model = fs.SEIRModel(
+    beta={"home": 0.08, "work": 0.05 * week * lockdown},
+    interventions=[fs.Isolation(after=1.0, share=0.5, layers=["work"])],   # at home, sick
+)
+sim = fs.Simulator(fs.layers(home=home, work=work), model, seed=2).seed_infection(50)
+print(sim.run(until=150.0).final_attack_rate)
+```
 
 To make some nodes more susceptible or more infectious than others, use
 `graph.with_node_factors(susceptibility, infectiousness)`, which works with every model.

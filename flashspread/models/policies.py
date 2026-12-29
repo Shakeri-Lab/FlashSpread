@@ -157,13 +157,18 @@ class Isolation:
         after: time between turning infectious and isolation.
         share: probability of each node to isolate when infectious.
         start: nobody isolates before this time.
+        layers: isolate only in these layers of a layered graph, such as ``["work"]``.
     """
 
     after: float
     share: float = 1.0
     start: float = 0.0
+    layers: tuple | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "after", _time("after", self.after))
         object.__setattr__(self, "share", _share("share", self.share))
         object.__setattr__(self, "start", _time("start", self.start))
+        if self.layers is not None:
+            names = (self.layers,) if isinstance(self.layers, str) else tuple(self.layers)
+            object.__setattr__(self, "layers", names)

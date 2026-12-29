@@ -47,6 +47,8 @@ _LAZY_EXPORTS = {
     "geometric": ("flashspread.graphs", "geometric"),
     "from_edges": ("flashspread.graphs", "from_edges"),
     "from_csr": ("flashspread.graphs", "from_csr"),
+    "layers": ("flashspread.graphs", "layers"),
+    "LayeredGraph": ("flashspread.core.graph", "LayeredGraph"),
     "GraphCSR": ("flashspread.core.graph", "GraphCSR"),
     # Blessed models and utilities
     "SISModel": ("flashspread.models", "SISModel"),
@@ -129,7 +131,9 @@ __all__ = [
     "geometric",
     "from_edges",
     "from_csr",
+    "layers",
     "GraphCSR",
+    "LayeredGraph",
     "load_graph",
     # Models
     "SISModel",
