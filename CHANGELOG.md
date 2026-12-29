@@ -11,6 +11,8 @@ No result of 2.1 changes.
 - Layers of contacts, such as home and work, with a transmission rate for each:
   `layers(home=..., work=...)` and `SEIRModel(beta={"home": ..., "work": ...})`. Isolation can be
   limited to some of them.
+- Waning immunity: `SEIRModel(immunity=...)`, also in ensembles. `engine.num_infections` counts the
+  infections of each node.
 
 ## 2.1.0 (not released yet)
 

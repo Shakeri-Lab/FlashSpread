@@ -18,7 +18,6 @@ from __future__ import annotations
 from dataclasses import replace
 import operator
 
-import numpy as np
 import torch
 
 from .config import EngineConfig
@@ -178,6 +177,8 @@ class Ensemble:
         Repeating the call repeats the runs. ``keep_infection_times=True`` also returns when
         each node was infected in each run.
         """
+        if keep_infection_times and self._engine._wanes:
+            raise ValueError("infection times are not kept if immunity wanes")
         times = sample_times(0.0, float(until), record_every)
         compute = self._side_by_side if self._options["use_fused"] else self._one_by_one
         counts, infected_at = [], []
@@ -202,13 +203,13 @@ class Ensemble:
                 engine.set_initial_state(*self._state)
             for _, count, state in self._seeds:
                 engine.seed_infection(count, state)
-            engine.simulate_until(times[-1])
+            counts = engine.counts_during(times)
             infected_at = engine.infected_at.cpu()[None] if keep_infection_times else None
-            yield engine.counts_at(times)[None], infected_at
+            yield counts[None], infected_at
 
     def _side_by_side(self, times, keep_infection_times: bool):
         from .engines._fixed_step_batch import FixedStepBatch, Process
-        from .engines.renewal_fixed_step import stream_keys
+        from .engines.renewal_fixed_step import Rehearsal, stream_keys
 
         engine = self._engine
         if self._batch is None:
@@ -222,13 +223,8 @@ class Ensemble:
                 window=window,
             )
         batch, until = self._batch, times[-1]
-        # Vaccinations stop the steps. Each part begins where the last one ended.
-        plans = [plan for plan in engine._plans if plan[1].time < until]
-        engine.reset()
-        steps = []
-        for stop in [policy.time for _, policy in plans] + [until]:
-            steps.append(engine._steps_until(stop) if stop > engine._origin else 0)
-            engine._origin = float(np.float32(stop))
+        rehearsal = Rehearsal(engine)
+        rehearsal.counts_during(times)
         for first in range(0, self.replicas, batch.num_runs):
             wanted = min(batch.num_runs, self.replicas - first)
             # The last batch may compute runs that nobody asked for.
@@ -241,17 +237,25 @@ class Ensemble:
             for start, count, state in self._seeds:
                 batch.seed(order_keys, start, count, engine._compartment[state])
             batch.draw_isolation(draw_keys)
-            for (index, policy), last in zip(plans, steps):
-                batch.compute(last)
-                now = float(np.float32(policy.time))
-                batch.vaccinate(index, policy, now, draw_keys, self._chosen(policy))
-            batch.compute(steps[-1])
-            counts = engine._compartments(batch.reached(torch.tensor(times)))[:wanted]
-            yield counts, batch.infection_times(until)[:wanted] if keep_infection_times else None
+            counts = []
+            for action, *what in rehearsal.actions:
+                if action == "compute":
+                    batch.compute(*what)
+                elif action == "vaccinate":
+                    index, policy, now = what
+                    batch.vaccinate(index, policy, now, draw_keys, self._named(policy))
+                elif action == "recount":
+                    batch.recount(*what)
+                else:
+                    counts.append(engine._compartments(batch.reached(*what))[:wanted])
+            if engine._wanes:
+                engine._check_past_doses(batch.largest_past_dose())
+            infected_at = batch.infection_times(until)[:wanted] if keep_infection_times else None
+            yield torch.cat(counts, dim=1), infected_at
 
-    def _chosen(self, policy) -> torch.Tensor | None:
+    def _named(self, policy) -> torch.Tensor | None:
         """Which places in the batch belong to the nodes that a vaccination names."""
-        chosen = self._engine._chosen(policy)
+        chosen = self._engine._named(policy)
         if chosen is None or self._batch.numbers is None:
             return chosen
         return chosen[self._batch.numbers]
@@ -261,7 +265,8 @@ class Ensemble:
         layers = self._engine._transmission.layers
         free = torch.cuda.mem_get_info(self.device)[0]
         free += torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device)
-        room = int(_MEMORY_SHARE * free) // (_BYTES_PER_ENTRY + 12 * (layers - 1))
+        size = _BYTES_PER_ENTRY + 12 * (layers - 1) + (24 if self._engine._wanes else 0)
+        room = int(_MEMORY_SHARE * free) // size
         most = min(_MAX_ENTRIES // layers, room) // self.num_nodes
         most = min(max(32, _BATCH_ENTRIES // self.num_nodes), max(1, most))
         if self.replicas <= most:

@@ -16,8 +16,8 @@ in version 2 and how to move from version 1.
 - **Fixed steps for SEIR.** The built-in SEIR model runs in long equal steps. It solves for
   the time of every infection within them and keeps the event times of every node.
 - **Schedules, layers, vaccines, isolation.** Transmission can change over time and differ
-  between kinds of contacts, holding times can follow any law, and interventions apply to random
-  or chosen nodes.
+  between kinds of contacts, holding times can follow any law, immunity can wane, and
+  interventions apply to random or chosen nodes.
 - **Current-rate adaptive execution.** With adaptive steps, susceptible CSR traversal,
   log-normal hazard evaluation, and compact rate-bound partials are fused; device
   reductions and a finalizer select the current step's `tau`, then a transition kernel
@@ -285,12 +285,28 @@ sim = fs.Simulator(fs.layers(home=home, work=work), model, seed=2).seed_infectio
 print(sim.run(until=150.0).final_attack_rate)
 ```
 
+With `immunity`, recovered nodes become susceptible again after some time, and can be infected
+many times:
+
+```python
+model = fs.SEIRModel(beta=0.08, immunity=fs.Gamma(mean=120.0, shape=4))
+sim = fs.Simulator(graph, model, seed=2).seed_infection(50)
+trajectory = sim.run(until=600.0)
+print(trajectory["I"][-1], sim.engine.num_infections.double().mean())
+```
+
+Such runs only remember the last infection of each node, so nodes are counted while they
+advance. Immunity shorter than two time steps can last a little longer than drawn; choose a
+shorter `time_step` if that matters.
+
 To make some nodes more susceptible or more infectious than others, use
 `graph.with_node_factors(susceptibility, infectiousness)`, which works with every model.
 
 These features need fixed steps, which are the default. In 60 random combinations of schedules,
 laws, vaccines, and isolation, the default step infected exactly the nodes of the exact solution
-for the same random numbers.
+for the same random numbers. With waning immunity as well, 31 of 32 random processes with 400
+nodes were within two nodes of the exact counts at all times. The other one, with many short
+immunities, was off by nine and became exact with a shorter step.
 
 ### Ensembles with adaptive steps
 
@@ -628,8 +644,8 @@ ruff check flashspread tests examples experiments
 ```
 
 CUDA/Triton tests skip automatically when a GPU is unavailable. The suite collects
-**495 tests**; on a CPU-only host the full invocation reports **435 passed, 60 skipped**,
-and `-m "not gpu"` reports **435 passed, 2 skipped, 58 deselected** (Python 3.12.3,
+**628 tests**; on a CPU-only host the full invocation reports **533 passed, 95 skipped**,
+and `-m "not gpu"` reports **533 passed, 2 skipped, 93 deselected** (Python 3.12.3,
 PyTorch 2.16.0+cpu, Triton 3.9.0). Counts depend on the environment, so they are quoted
 with it.
 

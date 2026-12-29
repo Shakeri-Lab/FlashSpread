@@ -393,8 +393,8 @@ class Simulator:
             getattr(self.model, "susceptible", 0), len(names)
         )
         sample = (
-            self._sample_afterwards
-            if hasattr(self._engine, "counts_at")
+            self._sample_events
+            if hasattr(self._engine, "counts_during")
             else self._sample_between_steps
         )
         times, counts = sample(until, record_every)
@@ -437,14 +437,13 @@ class Simulator:
             record()                               # final state
         return times, rows
 
-    def _sample_afterwards(self, until: float, record_every: float):
-        """Advance to ``until``, then count from the engine's stored event times."""
+    def _sample_events(self, until: float, record_every: float):
+        """Advance to ``until`` and count from the engine's stored event times."""
         start = self.current_time
-        self._engine.simulate_until(until)
-        end = self.current_time
-        self._has_stepped = self._has_stepped or end > start
-        times = sample_times(start, end, record_every)
-        return times, self._engine.counts_at(times).numpy()
+        times = sample_times(start, max(start, float(until)), record_every)
+        counts = self._engine.counts_during(times).numpy()
+        self._has_stepped = self._has_stepped or self.current_time > start
+        return times, counts
 
     def __repr__(self) -> str:
         kind = "markovian" if is_markovian(self.model) else "renewal"

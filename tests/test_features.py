@@ -11,12 +11,18 @@ import pytest
 import torch
 
 import flashspread as fs
+from flashspread.engines import renewal_fixed_step as fixed_step
 from flashspread.engines import (
     RenewalEngineFixedStep,
     create_ensemble_engine,
     create_renewal_engine,
 )
-from flashspread.engines.renewal_fixed_step import DOSE_UNITS, default_time_step
+from flashspread.engines.renewal_fixed_step import (
+    DOSE_UNITS,
+    default_time_step,
+    renewed_uniforms,
+    stream_keys,
+)
 
 from .conftest import requires_triton_interpreter
 from .test_fixed_step import _contacts, _graph
@@ -65,6 +71,25 @@ FEATURES = {
 }
 
 
+WANING = {
+    "short immunity": dict(beta=0.06, immunity=fs.Gamma(30.0, shape=4.0)),
+    "exponential immunity": dict(beta=0.06, immunity=fs.Exponential(25.0)),
+    "without a latent period": dict(
+        beta=0.09, latent=fs.Fixed(0.0), infectious=fs.Exponential(6.0),
+        immunity=fs.Weibull(25.0, shape=3.0),
+    ),
+    "layers and interventions": dict(
+        beta={"work": 0.12 * WEEK * LOCKDOWN, "home": 0.05},
+        immunity=fs.LogNormal(45.0, 40.0),
+        interventions=[
+            fs.Vaccination(time=50.5, share=0.5, efficacy=0.7),
+            fs.Isolation(after=2.0, share=0.5, layers="work"),
+            fs.Vaccination(time=90.0, share=0.2, leaky=False, efficacy=0.9),
+        ],
+    ),
+}
+
+
 def _model(**overrides):
     laws = dict(latent=fs.LogNormal(5.0, 4.0), infectious=fs.LogNormal(7.5, 5.0))
     return fs.SEIRModel(**{"beta": 0.1, **laws, **overrides})
@@ -79,16 +104,23 @@ def _split(contacts):
 
 
 def _contact_graph(contacts, name):
-    if isinstance(FEATURES[name].get("beta"), dict):
+    if isinstance({**FEATURES, **WANING}[name].get("beta"), dict):
         return fs.layers(**{layer: _graph(part) for layer, part in _split(contacts).items()})
     return _graph(contacts)
 
 
 def _exact_infection_times(contacts, engine, until):
+    return _exact_run(contacts, engine, until)[0]
+
+
+def _exact_run(contacts, engine, until, times=()):
     """Solve event by event for the random numbers of an engine at time zero.
 
     Between events every node receives dose at a constant rate, so the next infection
     follows from a division. An independent account of every feature.
+
+    Returns when each node was last infected, how often it became susceptible again, and the
+    number of nodes per compartment at each of ``times``.
     """
     n, model = len(contacts), engine.model
     betas, layers = {"all": model.beta}, {"all": contacts}
@@ -97,7 +129,9 @@ def _exact_infection_times(contacts, engine, until):
     isolated_layers = set(betas)
     infected = engine._infected_at.double().numpy().copy()
     threshold = engine._threshold.double().numpy() / DOSE_UNITS
-    latent, period = engine._latent.double().numpy(), engine._infectious.double().numpy()
+    latent, period, *immune = (lasts.double().numpy().copy() for lasts in engine._lasting())
+    immune = immune[0] if immune else np.full(n, np.inf)
+    renewals, counts, times = np.zeros(n, dtype=np.int64), [], list(times)
     protection, sheds_for, isolation_start, changes, vaccinations = np.ones(n), period, 0.0, [], []
     for index, policy in enumerate(model.interventions):
         uniform = engine._policy_uniform(index).numpy()
@@ -120,9 +154,27 @@ def _exact_infection_times(contacts, engine, until):
     vaccinations.sort(key=lambda item: item[0])
 
     dose, now = np.zeros(n), 0.0
-    while now < until:
+    while True:
+        for node in np.flatnonzero(infected + latent + period + immune <= now):
+            renewals[node] += 1
+            uniforms = renewed_uniforms(
+                torch.tensor([node]), stream_keys(engine._stream, engine._episode)[0],
+                torch.tensor([renewals[node]]),
+            )
+            threshold[node] = float(torch.ceil(-torch.log(uniforms[0]) * DOSE_UNITS)) / DOSE_UNITS
+            drawn = [law.draw(u).float().item() for law, u in zip(engine._laws, uniforms[1:])]
+            latent[node], period[node], immune[node] = drawn
+            infected[node], dose[node], protection[node] = np.inf, 0.0, 1.0
+        while times and times[0] <= now:
+            entered = [infected, infected + latent, infected + latent + period]
+            compartment = sum((when <= now).astype(int) for when in entered)
+            counts.append(np.bincount(compartment, minlength=4))
+            times.pop(0)
+        if now >= until:
+            break
         while vaccinations and vaccinations[0][0] <= now:
             _, policy, uniform, allowed = vaccinations.pop(0)
+            allowed &= np.isinf(infected)
             if policy.leaky:
                 protection[allowed & (uniform < policy.share)] *= 1.0 - policy.efficacy
             else:
@@ -139,14 +191,15 @@ def _exact_infection_times(contacts, engine, until):
         reached[at_risk] = now + (threshold - dose)[at_risk] / rate[at_risk]
         node = int(reached.argmin())
         others = np.concatenate(
-            [begin, end, begin + period, changes, [item[0] for item in vaccinations], [until]]
+            [begin, end, begin + period, begin + period + immune, changes, times[:1],
+             [item[0] for item in vaccinations], [until]]
         )
         upcoming = min(reached[node], others[others > now].min())
         dose += rate * (upcoming - now)
         now = upcoming
         if reached[node] == upcoming:
             infected[node] = upcoming
-    return np.where(infected <= until, infected, np.inf)
+    return np.where(infected <= until, infected, np.inf), renewals, np.array(counts)
 
 
 @pytest.mark.parametrize("weighted", [True, False])
@@ -179,6 +232,78 @@ def test_infection_times_are_those_of_the_exact_solution(name, weighted):
     again.seed_infection(12)
     again.simulate_until(45.0)
     assert torch.equal(again.infected_at, engine.infected_at)
+
+
+@pytest.mark.parametrize("weighted", [True, False])
+@pytest.mark.parametrize("name", WANING)
+def test_nodes_are_infected_again_when_immunity_wanes(name, weighted, monkeypatch):
+    monkeypatch.setattr(fixed_step, "STEPS_PER_COUNT", 37)  # so that a run counts anew
+    n, until = 400, 200.0
+    contacts = _contacts(n) if weighted else (_contacts(n) > 0).astype(float)
+    graph = _contact_graph(contacts, name)
+    # Some of the exponential times are short, and immunity cannot end within two steps.
+    config = fs.EngineConfig(time_step=0.25 if name == "exponential immunity" else None)
+    sim = fs.Simulator(graph, _model(**WANING[name]), device="cpu", seed=6, config=config)
+    sim.seed_infection(12)
+    times = np.arange(0.0, until + 1.0, 5.0)
+    infected, renewals, counts = _exact_run(contacts, sim.engine, until, times)
+    trajectory = sim.run(until=until, record_every=5.0)
+    assert renewals.mean() > 0.8 and trajectory.counts[-1, 0] < n
+    assert np.abs(trajectory.counts - counts).max() <= 2
+    often = sim.engine.num_infections.numpy()
+    assert (often != renewals + np.isfinite(infected)).mean() <= 0.01
+    # The engine has already renewed those who become susceptible in the step ahead.
+    known = (sim.engine._since <= until).numpy()
+    last, infected = sim.engine.infected_at.double().numpy()[known], infected[known]
+    assert (np.isfinite(last) != np.isfinite(infected)).mean() <= 0.01
+    both = np.isfinite(last) & np.isfinite(infected)
+    assert (np.abs(last[both] - infected[both]) > 0.01).mean() <= 0.02
+    assert torch.bincount(sim.engine.state, minlength=4).tolist() == trajectory.counts[-1].tolist()
+
+    # Stopping in between, and other sampling times, change nothing.
+    other = fs.Simulator(graph, sim.model, device="cpu", seed=6, config=config)
+    other.seed_infection(12)
+    parts = [other.run(until=end, record_every=1.0) for end in (3.0, 50.0, 77.7, until)]
+    assert torch.equal(other.engine.infected_at, sim.engine.infected_at)
+    np.testing.assert_array_equal(parts[1].counts[parts[1].times % 5 == 0][-1], trajectory.counts[10])
+
+
+def test_what_is_not_known_if_immunity_wanes():
+    graph, model = _graph(_contacts(100)), _model(beta=0.0, immunity=fs.Fixed(30.0))
+    sim = fs.Simulator(graph, model, device="cpu", seed=1).seed_infection(100)
+    counts = sim.run(until=200.0).counts
+    # Nobody is infected twice without transmission, and all are susceptible in the end.
+    assert counts[0].tolist() == [0, 100, 0, 0] and counts[-1].tolist() == [100, 0, 0, 0]
+    assert (sim.engine.num_infections == 1).all()
+    for ask in (
+        lambda: sim.engine.age,
+        lambda: sim.engine.counts_at([10.0]),
+        lambda: sim.engine.infection_time_errors(),
+        lambda: fs.Ensemble(graph, model, 2, device="cpu").run(5.0, keep_infection_times=True),
+    ):
+        with pytest.raises(ValueError, match="immunity wanes"):
+            ask()
+    with pytest.raises(ValueError, match="cannot be zero"):
+        _model(immunity=fs.Fixed(0.0))
+    with pytest.raises(ValueError, match="age-dependent"):
+        RenewalEngineFixedStep(graph, _model(immunity=fs.Fixed(9.0), transmission_mode="age_dependent"))
+    # Doses add up. Too large ones are refused rather than counted wrongly.
+    heavy = _model(beta=30.0, latent=fs.Fixed(1.0), infectious=fs.Fixed(4.0), immunity=fs.Fixed(4.0))
+    with pytest.raises(OverflowError, match="shorter time_step"):
+        fs.Simulator(graph, heavy, device="cpu", seed=1).seed_infection(20).run(until=100.0)
+
+
+def test_immunity_of_nodes_that_start_recovered():
+    n = 20_000
+    graph = fs.regular_graph(n, degree=4, algorithm="circulant", device="cpu")
+    law = fs.Gamma(30.0, shape=3.0)
+    engine = RenewalEngineFixedStep(graph, _model(immunity=law), seed=2)
+    engine.set_initial_state(torch.full((n,), 3), torch.full((n,), 20.0))
+    for time in (5.0, 25.0):
+        left = float(engine.counts_during([time])[0, 3]) / n
+        ages = torch.tensor([20.0 + time, 20.0], dtype=torch.float64)
+        expected = float(law.survival(ages)[0] / law.survival(ages)[1])
+        assert left == pytest.approx(expected, abs=4 * (0.25 / n) ** 0.5)
 
 
 def test_schedules():
@@ -245,7 +370,8 @@ def test_holding_times_follow_their_law(law, reference):
     reference = reference(pytest.importorskip("scipy.stats"))
     uniform = torch.cat([
         torch.linspace(0.001, 0.999, 5_000, dtype=torch.float64),
-        torch.logspace(-15.9, -3, 200, dtype=torch.float64),
+        # Older versions of SciPy lose digits further out.
+        torch.logspace(-10, -3, 200, dtype=torch.float64),
         1.0 - torch.logspace(-15.5, -3, 200, dtype=torch.float64),
     ])
     drawn = law.draw(uniform).numpy()
@@ -453,43 +579,52 @@ import torch
 import flashspread as fs
 from flashspread.engines import RenewalEngineFixedStep, RenewalEngineFixedStepFused
 from flashspread.engines import _fixed_step_batch as batch
-from tests.test_features import FEATURES, _contact_graph, _model
+from flashspread.engines import renewal_fixed_step as fixed_step
+from tests.test_features import FEATURES, WANING, _contact_graph, _model
 from tests.test_fixed_step import _contacts
 
 torch.cuda.device = contextlib.nullcontext  # the interpreter works on host tensors
 batch._LIST_PROGRAMS, batch._HUB, batch._ENTRIES_PER_CHECK = 2, 12, 1
 batch._MAX_SOLVED_AT_ONCE_WITH_HUBS = {at_once}
-contacts = _contacts(70)
+fixed_step.STEPS_PER_COUNT = 23  # so that a run with waning immunity counts anew
+contacts, features, waning = _contacts(70), dict({**FEATURES, **WANING}["{name}"]), "{name}" in WANING
 for weighted in {weighted}:
     graph = _contact_graph(contacts if weighted else (contacts > 0).astype(float), "{name}")
-    model = _model(**dict(FEATURES["{name}"]))
+    model = _model(**features)
     reference = RenewalEngineFixedStep(graph, model, seed=11)
     kernels = RenewalEngineFixedStepFused(graph, model, device="cpu", seed=11, csr_strategy="degree")
     for engine in (reference, kernels):
         engine.seed_infection(6)
         engine.simulate_until(8.0)
         engine.simulate_until({until})
-    assert 6 < int(reference.count_by_state()[1:].sum())
-    for name in ("infected_at", "infectious_at", "recovered_at", "_threshold"):
+    assert waning or 6 < int(reference.count_by_state()[1:].sum())
+    names = ["infected_at", "infectious_at", "recovered_at", "state", "num_infections", "_threshold"]
+    names += ["_since", "_base", "_renewals", "_immune"] if waning else []
+    for name in names:
         first, second = getattr(reference, name), getattr(kernels, name)
-        second = kernels._by_number(second) if name == "_threshold" else second
+        second = kernels._by_number(second) if name.startswith("_") else second
         assert torch.equal(first, second), name
+    assert not waning or int(reference._renewals.sum()) > 10
 
     runs = fs.Ensemble(graph, model, 3, device="cpu", seed=11).seed_infection(6)
-    one_by_one = runs.run({until}, 2.0, keep_infection_times=True)
+    one_by_one = runs.run({until}, 1.5, keep_infection_times=not waning)
     runs._options = dict(runs._options, use_fused=True, use_cuda_graph=False, csr_strategy="degree")
     runs._batch_width = lambda: 2
-    together = runs.run({until}, 2.0, keep_infection_times=True)
-    np.testing.assert_array_equal(together.infected_at, one_by_one.infected_at)
+    together = runs.run({until}, 1.5, keep_infection_times=not waning)
     np.testing.assert_array_equal(together.counts, one_by_one.counts)
-    np.testing.assert_array_equal(one_by_one.infected_at[0], reference.infected_at.numpy())
+    if not waning:
+        np.testing.assert_array_equal(together.infected_at, one_by_one.infected_at)
+        np.testing.assert_array_equal(one_by_one.infected_at[0], reference.infected_at.numpy())
 """
 
 
 @requires_triton_interpreter
-@pytest.mark.parametrize("name", FEATURES)
+@pytest.mark.parametrize("name", [*FEATURES, *WANING])
 def test_kernels_give_the_bits_of_the_reference(name):
     weighted, until = ("(True, False)", "16.3") if name == "everything" else ("(False,)", "15.0")
+    until = "60.0" if name in WANING else until
+    if name == "without a latent period":  # which takes many passes
+        until = "36.0"
     script = _KERNEL_SCRIPT.replace("{name}", name).replace("{until}", until)
     # Ensembles always solve from a list, so let single runs solve at once, except for one.
     script = script.replace("{at_once}", "0" if name == "schedule" else "1 << 18")
@@ -506,19 +641,23 @@ def test_kernels_give_the_bits_of_the_reference(name):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("weighted", [True, False])
-@pytest.mark.parametrize("name", FEATURES)
+@pytest.mark.parametrize("name", [*FEATURES, *WANING])
 def test_a_gpu_gives_the_bits_of_a_cpu(name, weighted):
     contacts = _contacts(2_000)
     graph = _contact_graph(contacts if weighted else (contacts > 0).astype(float), name)
-    model = _model(**FEATURES[name])
+    model, waning = _model(**{**FEATURES, **WANING}[name]), name in WANING
+    until = 200.0 if waning else 60.0
     results = []
     for device in ("cpu", "cuda"):
         runs = fs.Ensemble(graph.to(device), model, 5, device=device, seed=11).seed_infection(20)
-        results.append(runs.run(until=60.0, keep_infection_times=True))
+        results.append(runs.run(until=until, keep_infection_times=not waning))
         sim = fs.Simulator(graph.to(device), model, device=device, seed=11).reset(episode=3)
-        sim.seed_infection(20).run(until=60.0)
-        np.testing.assert_array_equal(
-            sim.engine.infected_at.cpu().numpy(), results[-1].infected_at[3]
-        )
-    np.testing.assert_array_equal(results[0].infected_at, results[1].infected_at)
+        single = sim.seed_infection(20).run(until=until)
+        np.testing.assert_array_equal(single.counts, results[-1].counts[3])
+        if not waning:
+            np.testing.assert_array_equal(
+                sim.engine.infected_at.cpu().numpy(), results[-1].infected_at[3]
+            )
     np.testing.assert_array_equal(results[0].counts, results[1].counts)
+    if not waning:
+        np.testing.assert_array_equal(results[0].infected_at, results[1].infected_at)

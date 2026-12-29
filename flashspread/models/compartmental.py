@@ -253,6 +253,7 @@ class SEIRModel:
         *,
         latent: HoldingTime | None = None,
         infectious: HoldingTime | None = None,
+        immunity: HoldingTime | None = None,
         interventions: tuple = (),
     ):
         """
@@ -273,19 +274,23 @@ class SEIRModel:
                 ``Gamma(mean=5, shape=3)``. It replaces ``mean_ei`` and ``median_ei``.
             infectious: Law of the infectious period, in place of ``mean_ir`` and
                 ``median_ir``.
+            immunity: Law of the time after which a recovered node becomes
+                susceptible again. By default, immunity lasts forever.
             interventions: :class:`~flashspread.Vaccination` and
                 :class:`~flashspread.Isolation` objects.
         """
-        for name, law in (("latent", latent), ("infectious", infectious)):
+        laws = ("latent", latent), ("infectious", infectious), ("immunity", immunity)
+        for name, law in laws:
             if law is not None and not isinstance(law, HoldingTime):
                 raise TypeError(f"{name} must be a holding time such as Gamma(mean=5, shape=3)")
         if isinstance(latent, LogNormal):
             mean_ei, median_ei, latent = latent.mean, latent.median, None
         if isinstance(infectious, LogNormal):
             mean_ir, median_ir, infectious = infectious.mean, infectious.median, None
-        if infectious == Fixed(0.0):
-            raise ValueError("the infectious period cannot be zero")
+        if Fixed(0.0) in (infectious, immunity):
+            raise ValueError("the infectious period and immunity cannot be zero")
         self._other_latent, self._other_infectious = latent, infectious
+        self.immunity = immunity
         self.interventions = tuple(interventions)
         for policy in self.interventions:
             if not isinstance(policy, (Vaccination, Isolation)):
@@ -388,6 +393,7 @@ class SEIRModel:
             isinstance(self.beta, (Schedule, dict))
             or self._other_latent
             or self._other_infectious
+            or self.immunity
             or self.interventions
         )
 

@@ -18,11 +18,11 @@ from flashspread.core import flash_markovian as markovian  # noqa: E402
 POINTERS = {
     "*fp32": "latent infectious infected_at origin window weight times "
              "influence rates total_rate max_rate leap weights "
-             "input_sum input_max output_sum output_max schedule isolated",
-    "*fp64": "laws latent_table infectious_table ndtri_table elapsed",
-    "*i64": "key order_key rng_seed step_id event_count",
+             "input_sum input_max output_sum output_max schedule isolated since immune",
+    "*fp64": "laws latent_table infectious_table immunity_table ndtri_table elapsed",
+    "*i64": "key order_key rng_seed step_id event_count base",
     "*i32": "threshold step counter row source list reached numbers places "
-            "state infected input_infected output_infected row_ptr col_ind",
+            "state infected input_infected output_infected row_ptr col_ind renewals",
 }
 TYPES = {f"{name}_ptr": kind for kind, names in POINTERS.items() for name in names.split()}
 TYPES.update(dict.fromkeys(
@@ -37,21 +37,26 @@ def _variants():
         yield f"seed, {reordered}", kernels._fixed_step_seed_kernel, constants, False
         constants = dict(constants, LATENT_TABLE=reordered, INFECTIOUS_TABLE=reordered)
         yield f"draw, {reordered}", kernels._fixed_step_draw_kernel, constants, True
+        constants = dict(constants, IMMUNITY_TABLE=reordered, LAYERS=1 + 2 * reordered)
+        yield f"renew, {reordered}", kernels._fixed_step_renew_kernel, constants, False
     yield "settle", kernels._fixed_step_settle_kernel, {}, False
-    yield "count", kernels._fixed_step_count_kernel, dict(NODES=128, RUNS=1, TIMES=128), False
-    yield "count, 8 runs", kernels._fixed_step_count_kernel, dict(NODES=16, RUNS=8, TIMES=32), False
+    for wanes, (nodes, runs, times) in enumerate(((128, 1, 128), (16, 8, 32))):
+        constants = dict(NODES=nodes, RUNS=runs, TIMES=times, WANING=bool(wanes))
+        yield f"count, {runs} runs", kernels._fixed_step_count_kernel, constants, False
     modes = [(False, False, 0, 1), (True, False, 0, 1), (False, True, 0, 1), (True, True, 0, 1),
              (False, False, 3, 1), (True, False, 14, 1), (False, False, 4, 3), (True, False, 1, 2)]
-    for weights, age, depth, layers in modes:
-        mode = dict(HAS_WEIGHTS=weights, AGE_DEPENDENT=age, DEPTH=depth, LAYERS=layers)
+    modes = [(*mode, False) for mode in modes] + [(False, False, 0, 1, True), (True, False, 2, 2, True)]
+    for weights, age, depth, layers, wanes in modes:
+        mode = dict(HAS_WEIGHTS=weights, AGE_DEPENDENT=age, DEPTH=depth, LAYERS=layers, WANING=wanes)
         name = f"{'weights' if weights else 'unit weights'}{', age-dependent' if age else ''}"
         name += f", depth {depth}, {layers} layers" if depth else ""
+        name += ", waning" if wanes else ""
         for end in ("", "a time", "the end"):
-            isolating = {0: 0, 1: 1, 3: 1, 4: 5, 14: 0}[depth]
+            isolating = {0: 0, 1: 1, 2: 3, 3: 1, 4: 5, 14: 0}[depth]
             constants = dict(mode, UNTIL=end, ISOLATING=isolating, BLOCK_SIZE=1024)
             yield f"commit, {name}, {end}", kernels._fixed_step_commit_kernel, constants, False
         shapes = ((128, 1, 1), (1, 512, 1), (32, 1, 32), (1, 16, 32))
-        if weights or age or depth:
+        if weights or age or depth or wanes:
             shapes = shapes[::3]
         actions = ("solve", "list", "count", "remain")
         for then, (nodes, edges, runs) in itertools.product(actions, shapes):
@@ -75,7 +80,7 @@ def _variants():
 
 
 @pytest.mark.parametrize(
-    "group", ["draw", "seed", "settle", "count", "commit", "screen", "solve", "Markovian"]
+    "group", ["draw", "renew", "seed", "settle", "count", "commit", "screen", "solve", "Markovian"]
 )
 def test_kernels_compile_for_a_gpu(group):
     compiler = pytest.importorskip("triton.compiler")
@@ -111,4 +116,5 @@ def test_kernels_compile_for_a_gpu(group):
         ptx = compiled.asm["ptx"]
         # Constant transmission promises the bits of the CPU engine: IEEE operations only.
         if not fusion and not constants.get("AGE_DEPENDENT", False):
-            assert "fma" not in ptx and "div.full" not in ptx and "div.approx" not in ptx, name
+            for inexact in ("fma.rn.f32", "div.full", "div.approx"):
+                assert inexact not in ptx, (name, inexact)

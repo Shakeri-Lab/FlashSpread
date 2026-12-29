@@ -8,6 +8,7 @@ of a complete, successful check exists.
   tests      every test that needs a GPU
   accuracy   the SEIR model against exact event-driven simulation, and its own error estimate
   timing     setup and run time of single runs, and time per run of ensembles
+  features   run time with schedules, vaccines, layers, waning immunity, and of exact SIR
   choices    settings that the engine chooses by itself, against their alternatives
 
     python experiments/gpu_release_check.py                       # on a GPU
@@ -169,6 +170,35 @@ def part_timing(device, quick) -> dict:
     return {"single_runs": single, "ensembles": ensembles}
 
 
+def part_features(device, quick) -> list[dict]:
+    import flashspread as fs
+
+    n = 20_000 if quick else 1_000_000
+    graph = random_regular(n, 1, device)
+    week = fs.Schedule([0, 5], [1.0, 0.6], period=7)
+    layered = fs.layers(home=random_regular(n, 2, device), work=graph)
+    beta, fixed = MODEL["beta"], fs.EngineConfig(stepping="fixed")
+    vaccine = fs.Vaccination(time=20.0, share=0.5, efficacy=0.8)
+    models = {
+        "none": (graph, fs.SEIRModel(**MODEL)),
+        "weekly schedule": (graph, fs.SEIRModel(**{**MODEL, "beta": beta * week})),
+        "gamma holding times": (graph, fs.SEIRModel(
+            beta=beta, latent=fs.Gamma(5.0, 3.0), infectious=fs.Gamma(7.5, 3.0))),
+        "vaccine and isolation": (graph, fs.SEIRModel(
+            **MODEL, interventions=[vaccine, fs.Isolation(after=2.0, share=0.5)])),
+        "two layers": (layered, fs.SEIRModel(**{**MODEL, "beta": {"home": 0.1, "work": 0.1}})),
+        "waning immunity": (graph, fs.SEIRModel(**MODEL, immunity=fs.Gamma(30.0, 4.0))),
+        "exact SIR": (graph, fs.SIRModel(beta=beta, gamma=0.15)),
+    }
+    rows = []
+    for name, (contacts, model) in models.items():
+        sim = fs.Simulator(contacts, model, device=device, seed=0, config=fixed)
+        rows.append({"feature": name, "nodes": n, **times(sim, quick)})
+        print("  ", json.dumps(rows[-1]), flush=True)
+        del sim
+    return rows
+
+
 def part_choices(device, quick) -> list[dict]:
     import flashspread as fs
     from flashspread.engines import _fixed_step_batch as batch
@@ -275,7 +305,7 @@ def times(sim, quick) -> dict:
 
 
 PARTS = {"tests": part_tests, "accuracy": part_accuracy, "timing": part_timing,
-         "choices": part_choices}
+         "features": part_features, "choices": part_choices}
 
 
 def environment(device) -> dict:

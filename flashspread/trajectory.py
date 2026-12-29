@@ -140,7 +140,10 @@ class Trajectories:
 
     @property
     def final_attack_rate(self) -> np.ndarray:
-        """Final non-susceptible fraction of each run."""
+        """Final non-susceptible fraction of each run.
+
+        If immunity wanes, this leaves out those who have become susceptible again.
+        """
         return 1.0 - self.counts[:, -1, self.susceptible_state] / self.num_nodes
 
     def __getitem__(self, key):

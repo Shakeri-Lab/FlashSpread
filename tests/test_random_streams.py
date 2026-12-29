@@ -11,6 +11,11 @@ import torch
 import flashspread as fs
 from flashspread.core.host_rng import random_nodes
 from flashspread.engines import RenewalEngineFixedStep
+from flashspread.engines.renewal_fixed_step import (
+    immunity_uniform,
+    renewed_uniforms,
+    stream_keys,
+)
 
 from .conftest import requires_triton_interpreter
 
@@ -74,6 +79,19 @@ def test_who_takes_part_in_an_intervention_keeps_its_meaning(seed, episode, expe
     engine.reset(episode=episode)
     drawn = [engine._policy_uniform(index)[[0, 999]].tolist() for index in (0, 1)]
     assert [[value.hex() for value in row] for row in drawn] == expected
+
+
+def test_later_infections_keep_their_random_numbers():
+    nodes, key = torch.tensor([0, 999]), stream_keys(2**64 - 1, 5)[0]
+    immunity = immunity_uniform(nodes, key).tolist()
+    assert [value.hex() for value in immunity] == ["0x1.266b54a0d290fp-1", "0x1.039a9b7ed607dp-1"]
+    drawn = renewed_uniforms(nodes, key, torch.tensor([1, 7]))
+    assert [[value.hex() for value in row.tolist()] for row in drawn] == [
+        ["0x1.43ecd9e14cab1p-1", "0x1.6818b21a89bc5p-1"],
+        ["0x1.dd715d661a61bp-1", "0x1.131a810b9b2c1p-1"],
+        ["0x1.deb6ac13653abp-1", "0x1.b323b9d5b83a9p-1"],
+        ["0x1.f146e7cdb0031p-1", "0x1.92250607180a2p-2"],
+    ]
 
 
 @pytest.mark.parametrize(

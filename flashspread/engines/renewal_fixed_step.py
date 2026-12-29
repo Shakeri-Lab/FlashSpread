@@ -31,6 +31,11 @@ of the integral of ``beta``, which :class:`Transmission` looks up. Isolation end
 source sheds. A vaccination stops the steps at its time, subtracts from each threshold the dose
 received so far, changes what is left, and starts the steps anew.
 
+**Waning immunity.** When the immunity of a node ends, :meth:`_renew` adds the dose of its last
+infection to what it has put out before, and draws new random numbers. The node's threshold
+then counts from the dose that it had received by that time, its ``_base``. The infection before
+is forgotten, so nodes have to be counted while a run advances, which :meth:`counts_during` does.
+
 **Layers.** If a graph has several kinds of contacts with rates of their own, a source has a
 window and a dose for each. They are stored one after the other, and ``_columns`` holds the
 number ``source * layers + layer`` for each edge.
@@ -54,6 +59,7 @@ from ..core.host_rng import (
     INITIAL_CONDITION_DOMAIN,
     SPLITMIX_INCREMENT,
     STREAM_STRIDE,
+    _mix64,
     _splitmix_uniform_,
     normalize_seed,
     offset_seed,
@@ -86,6 +92,10 @@ MAX_ROUNDS = 24
 MAX_PASSES = 64
 #: Most layers of contacts.
 MAX_LAYERS = 8
+#: If immunity wanes, doses are counted anew after this many steps, so that they stay small.
+STEPS_PER_COUNT = 512
+#: The largest dose along an edge that sources may have put out by then.
+MAX_PAST_DOSE = 200.0
 #: Threshold of nodes that cannot be infected.
 NEVER = 2**31 - 1
 
@@ -102,6 +112,8 @@ def default_time_step(model) -> float:
     steps exact in fp32.
     """
     length = model.latent.quantile(0.15) or model.infectious.quantile(0.5) / 4.0
+    if model.immunity is not None:  # A step should not hold more than one infection of a node.
+        length = min(length, model.immunity.quantile(0.15) / 2.0)
     # The margin keeps rounding from halving a step that is a power of two already.
     return 2.0 ** math.floor(math.log2(length) + 1e-6)
 
@@ -136,6 +148,20 @@ def policy_uniform(nodes: torch.Tensor, key, index: int) -> torch.Tensor:
     return _splitmix_uniform_(counter, torch.empty_like(counter, dtype=torch.float64))
 
 
+def immunity_uniform(nodes: torch.Tensor, key) -> torch.Tensor:
+    """Uniform number of each node for how long immunity lasts after its first infection."""
+    return policy_uniform(nodes, key, -4)
+
+
+def renewed_uniforms(nodes: torch.Tensor, key, number: torch.Tensor) -> list[torch.Tensor]:
+    """Uniform numbers for an infection after the first, whose ``number`` is one or more.
+
+    In the order threshold, latent period, infectious period, and immunity.
+    """
+    key = _mix64(key + number.to(torch.int64) * SPLITMIX_INCREMENT)
+    return [*uniform_draws(nodes, key), immunity_uniform(nodes, key)]
+
+
 def vaccinated_thresholds(threshold, uniform, policy: Vaccination, chosen=None):
     """What is left of each threshold after a vaccination, given what was left before.
 
@@ -158,12 +184,13 @@ def _thresholds(uniform: torch.Tensor) -> torch.Tensor:
     return torch.ceil(-torch.log(uniform) * DOSE_UNITS).to(torch.int32)
 
 
-def draw_open_times(uniforms, infected_at, latent, infectious, now: float, laws):
+def draw_open_times(uniforms, infected_at, *lasting, now: float, laws):
     """Draw whatever is still open for each node, given its past.
 
-    A holding time under way is drawn given how long it has lasted, and one that is over
+    ``lasting`` holds how long the nodes stay in E, in I, and if immunity wanes, in R. A
+    holding time under way is drawn given how long it has lasted, and one that is over
     stays. Thresholds have no memory, so a susceptible node gets a fresh one. Returns the
-    thresholds, latent periods, and infectious periods.
+    thresholds, and then the same as ``lasting``.
     """
     after = float(np.nextafter(np.float32(now), np.float32(np.inf)))
 
@@ -180,22 +207,23 @@ def draw_open_times(uniforms, infected_at, latent, infectious, now: float, laws)
 
     threshold = _thresholds(uniforms[0])
     threshold.masked_fill_(torch.isfinite(infected_at), 0)
-    return (
-        threshold,
-        redraw(latent, infected_at, uniforms[1], laws[0]),
-        redraw(infectious, infected_at + latent, uniforms[2], laws[1]),
-    )
+    drawn, since = [threshold], infected_at
+    for lasts, uniform, law in zip(lasting, uniforms[1:], laws):
+        drawn.append(redraw(lasts, since, uniform, law))
+        since = since + lasts
+    return drawn
 
 
 def initial_times(state: torch.Tensor, age: torch.Tensor, now: float):
-    """When each node was infected, and how long it spent in E and I, as far as is known.
+    """When each node was infected, and how long it stays in E, I, and R, as far as is known.
 
     A node in I or R gets the same entry time for its earlier transitions. A holding time
     that is not over yet is infinite; :func:`draw_open_times` fills it in.
     """
     infected_at = torch.where(state >= 1, now - age, math.inf)
     latent = torch.where(state >= 2, 0.0, math.inf).to(infected_at)
-    return infected_at, latent, torch.where(state >= 3, 0.0, math.inf).to(infected_at)
+    infectious = torch.where(state >= 3, 0.0, math.inf).to(infected_at)
+    return infected_at, latent, infectious, torch.full_like(infectious, math.inf)
 
 
 def _holding_times(uniform, age, law) -> torch.Tensor:
@@ -257,16 +285,20 @@ class RenewalEngineFixedStep:
             )
         # An SIR model has no compartment E. Its three are the numbers 0, 2, and 3 in here.
         self._compartment = (0, 2, 3) if self.model.num_states == 3 else (0, 1, 2, 3)
-        self._laws = model.latent, model.infectious
+        self._laws = [model.latent, model.infectious]
+        self._wanes = model.immunity is not None
+        if self._wanes:
+            self._laws.append(model.immunity)
         self._repeats = model.latent == Fixed(0.0)
         self._age_dependent = model.transmission_mode == "age_dependent"
         if self._age_dependent and (
             isinstance(model.beta, (Schedule, dict))
             or not isinstance(model.infectious, LogNormal)
+            or self._wanes
         ):
             raise ValueError(
-                "age-dependent transmission needs a constant beta and a log-normal infectious "
-                "period"
+                "age-dependent transmission needs a constant beta, a log-normal infectious "
+                "period, and lasting immunity"
             )
         self._plans = [
             (index, policy)
@@ -337,6 +369,14 @@ class RenewalEngineFixedStep:
         self._threshold = per_node(dtype=torch.int32)
         # Time between turning infectious and isolation, infinite for those who do not isolate.
         self._isolated = per_node() if self._isolation else None
+        self._window = None
+        if self._wanes:
+            self._immune = per_node()
+            # When each node became susceptible again, the dose it had received by then, and
+            # how often it did.
+            self._since = per_node()
+            self._base = per_node(dtype=torch.int64)
+            self._renewals = per_node(dtype=torch.int32)
 
     def _largest_rate(self) -> float:
         """A power of two that no single edge's transmission rate exceeds."""
@@ -426,18 +466,28 @@ class RenewalEngineFixedStep:
         self._threshold.copy_(_thresholds(threshold))
         self._latent.copy_(self._laws[0].draw(latent))
         self._infectious.copy_(self._laws[1].draw(infectious))
+        if self._wanes:
+            uniform = immunity_uniform(self._node_numbers(), self._keys()[0])
+            self._immune.copy_(self._laws[2].draw(uniform))
+            self._forget_renewals()
+
+    def _forget_renewals(self) -> None:
+        for values in (self._since, self._base, self._renewals):
+            values.zero_()
+
+    def _lasting(self) -> list[torch.Tensor]:
+        """How long each node stays in E, in I, and if immunity wanes, in R."""
+        return [self._latent, self._infectious] + ([self._immune] if self._wanes else [])
 
     def _draw_future(self) -> None:
         """Draw whatever has not happened yet, given each node's past."""
+        uniforms = self._uniform_draws()
+        if self._wanes:
+            uniforms.append(immunity_uniform(self._node_numbers(), self._keys()[0]))
         drawn = draw_open_times(
-            self._uniform_draws(),
-            self._infected_at,
-            self._latent,
-            self._infectious,
-            self._clock(),
-            self._laws,
+            uniforms, self._infected_at, *self._lasting(), now=self._clock(), laws=self._laws
         )
-        for times, values in zip((self._threshold, self._latent, self._infectious), drawn):
+        for times, values in zip([self._threshold, *self._lasting()], drawn):
             times.copy_(values)
 
     # ---- initial conditions ------------------------------------------------
@@ -466,12 +516,16 @@ class RenewalEngineFixedStep:
         nodes = random_nodes(self._keys()[1], self.num_nodes, first, count, device=self.device)
         # These nodes may have used their random numbers already, or drawn them given an age.
         threshold, latent, infectious = self._uniform_draws(nodes)
+        immune = immunity_uniform(nodes, self._keys()[0])
         if self._places is not None:
             nodes = self._places[nodes].to(torch.int64)
         self._threshold[nodes] = 0 if state else _thresholds(threshold)
         self._latent[nodes] = self._laws[0].draw(latent).float()
         self._infectious[nodes] = self._laws[1].draw(infectious).float()
         self._infected_at[nodes] = self._clock() if state else math.inf
+        if self._wanes:
+            self._immune[nodes] = self._laws[2].draw(immune).float()
+            self._since[nodes] = 0.0
         # A node placed in I or R has spent no time in the compartments before.
         if state >= 2:
             self._latent[nodes] = 0.0
@@ -496,8 +550,10 @@ class RenewalEngineFixedStep:
             state, age = state[self._numbers], age[self._numbers]
         self._interrupt()
         known = initial_times(state, age, self._clock())
-        for times, values in zip((self._infected_at, self._latent, self._infectious), known):
+        for times, values in zip([self._infected_at, *self._lasting()], known):
             times.copy_(values)
+        if self._wanes:
+            self._forget_renewals()
         self._draw_future()
         self._restart()
 
@@ -519,7 +575,10 @@ class RenewalEngineFixedStep:
     def _keep_remaining_thresholds(self) -> None:
         """Count doses from now on: subtract what each node has received so far."""
         self._window = self._windows()
-        remaining = (self._threshold - self._received_by(self._clock())).clamp_min(1)
+        received = self._received_by(self._clock())
+        if self._wanes:  # Those who are immune until later begin to count then.
+            received = torch.where(self._since > self._clock(), 0, received - self._base)
+        remaining = (self._threshold - received).clamp_min(1)
         remaining = torch.where(self._threshold < NEVER, remaining, NEVER)
         self._threshold.copy_(remaining.masked_fill(torch.isfinite(self._infected_at), 0))
 
@@ -535,6 +594,14 @@ class RenewalEngineFixedStep:
         self._restart()
 
     def _chosen(self, policy: Vaccination) -> torch.Tensor | None:
+        """Which places belong to nodes that a vaccination can reach, or None for all."""
+        named = self._named(policy)
+        if not self._wanes:
+            return named
+        susceptible = self._since <= self._clock()
+        return susceptible if named is None else susceptible & named
+
+    def _named(self, policy: Vaccination) -> torch.Tensor | None:
         """Which places belong to the nodes that a vaccination names, or None for all."""
         if policy.nodes is None:
             return None
@@ -552,7 +619,10 @@ class RenewalEngineFixedStep:
         self._prepare_steps()
 
     def _prepare_steps(self) -> None:
+        self._window = None  # Forget the dose of earlier infections.
         self._window = self._windows()
+        if self._wanes:
+            self._base.zero_()
         # Nodes whose infection time the last step has set, moved, or withdrawn.
         self._moved = torch.empty(0, dtype=torch.int64, device=self.device)
         self._over = False
@@ -570,11 +640,48 @@ class RenewalEngineFixedStep:
         if not target_time > self._now:
             return
         self.graph._assert_unchanged(self._graph_signature, owner=type(self).__name__)
-        while self._pending and self._pending[0][1].time < target_time:
-            index, policy = self._pending.pop(0)
-            self._advance(policy.time)
-            self._vaccinate(index, policy)
+        while True:
+            stop = min(self._pending[0][1].time if self._pending else math.inf, self._recount_at())
+            if not stop < target_time:
+                break
+            self._advance(stop)
+            if self._pending and self._pending[0][1].time == stop:
+                self._vaccinate(*self._pending.pop(0))
+            else:
+                self._withdraw()
+                self._keep_remaining_thresholds()
+                self._restart()
         self._advance(target_time)
+
+    def _recount_at(self) -> float:
+        """When to begin counting doses anew."""
+        return self._bound(STEPS_PER_COUNT) if self._wanes else math.inf
+
+    def counts_during(self, times) -> torch.Tensor:
+        """Advance to the last of ``times``, which must increase, and count at each of them.
+
+        Gives the numbers of nodes per compartment, one row per time, on the host.
+        """
+        times = [float(time) for time in times]
+        if not self._wanes:
+            self.simulate_until(times[-1])
+            return self.counts_at(times)
+        # Count before the infections of these times are forgotten.
+        rows, first = [], 0
+        while first < len(times):
+            self.simulate_until(times[first])
+            last = first + 1
+            while last < len(times) and times[last] <= self._known_until():
+                last += 1
+            self.simulate_until(times[last - 1])
+            rows.append(self.counts_at(times[first:last]))
+            first = last
+        return torch.cat(rows)
+
+    def _known_until(self) -> float:
+        """Up to when nothing else has to be computed, and no vaccination is due."""
+        until = min(self._bound(max(self._steps_from_origin - 1, 0)), self._recount_at())
+        return min([until] + [policy.time for _, policy in self._pending[:1]])
 
     def _advance(self, target_time: float) -> None:
         if not target_time > self._now:
@@ -585,6 +692,20 @@ class RenewalEngineFixedStep:
             self._launch(before, steps)
             self.total_steps += self._steps_from_origin - before
         self._now = target_time
+        if self._wanes:
+            self._check_past_doses(self._largest_past_dose())
+
+    def _check_past_doses(self, past: float) -> None:
+        if self._contacts.has_weights and self._contacts.num_edges:
+            past *= float(self._contacts.weights_storage.max())
+        if past > MAX_PAST_DOSE:
+            raise OverflowError(
+                f"a node has put out a dose of {past:.0f} along an edge within {STEPS_PER_COUNT} "
+                "steps, which is too much to stay accurate; use a shorter time_step"
+            )
+
+    def _largest_past_dose(self) -> float:
+        return float(self._window[:, 2].max())
 
     def _steps_until(self, target_time: float) -> int:
         """Steps to compute, from the last restart, to know everything up to a time."""
@@ -616,7 +737,8 @@ class RenewalEngineFixedStep:
                 if not (self._repeats and self._moved.numel()):
                     break
                 self._compute_step(step)
-            self._over = quiet and not self._can_go_on()
+            # If immunity wanes, others may still become susceptible.
+            self._over = quiet and not self._wanes and not self._can_go_on()
 
     def _can_go_on(self) -> bool:
         """Whether the present infections, left to run their course, would cause another one."""
@@ -625,13 +747,57 @@ class RenewalEngineFixedStep:
 
     def _reaches_threshold(self, when: float | None, nodes: torch.Tensor) -> torch.Tensor:
         """Whether the dose of each node by ``when``, or in the end, reaches its threshold."""
+        received = self._received_by(when, nodes)
+        return (received >= self._needed(nodes)) & (self._threshold[nodes] < NEVER)
+
+    def _needed(self, nodes: torch.Tensor) -> torch.Tensor:
+        """The dose at which each of ``nodes`` is infected."""
         threshold = self._threshold[nodes]
-        return (self._received_by(when, nodes) >= threshold) & (threshold < NEVER)
+        return threshold + self._base[nodes] if self._wanes else threshold
+
+    def _renew(self, back: float, stop: float) -> None:
+        """Make nodes susceptible again whose immunity ends by ``stop``.
+
+        Only if they have recovered by ``back``, the start of the step before. What happened
+        until then is final. Immunity shorter than two steps may therefore last a bit longer.
+        """
+        recovered = self._infected_at + self._latent + self._infectious
+        ends = recovered + self._immune
+        nodes = torch.nonzero((ends <= stop) & (recovered <= back)).squeeze(1)
+        if not nodes.numel():
+            return
+        # Strictly after ``back``, for _count_from.
+        self._since[nodes] = ends[nodes].clamp_min(self._earliest(back))
+        sources = self._in_layers(nodes)
+        begin, end, past = self._window[sources].unbind(1)
+        put_out = past + (end - begin)
+        nobody = torch.full_like(begin, math.inf)
+        self._window[sources] = torch.stack((nobody, nobody, put_out), dim=1)
+
+        self._renewals[nodes] += 1
+        numbers = self._node_numbers()[nodes]
+        key = stream_keys(self._stream, self._episode)[0]
+        threshold, *uniforms = renewed_uniforms(numbers, key, self._renewals[nodes])
+        self._threshold[nodes] = _thresholds(threshold)
+        for times, uniform, law in zip(self._lasting(), uniforms, self._laws):
+            times[nodes] = law.draw(uniform).float()
+        self._infected_at[nodes] = math.inf
+
+    def _count_from(self, nodes: torch.Tensor, back: float) -> None:
+        """Work out the dose that nodes had received when they became susceptible again.
+
+        A source may still have been infected at another time than it seemed in the last step.
+        """
+        nodes = nodes[self._since[nodes] > back]
+        if nodes.numel():
+            self._base[nodes] = self._receive(self._sources(nodes), self._since[nodes])[0]
 
     def _compute_step(self, step: int) -> bool:
         """Compute a step, and return whether that changed any infection time."""
         start, stop = self._bound(step), self._bound(step + 1)
         back = self._bound(max(step - 1, 0))
+        if self._wanes:
+            self._renew(back, stop)
 
         # Commit. The dose by the start of the step has changed for nodes that moved into or
         # out of the previous step. Their neighbors may have been infected at another time.
@@ -644,13 +810,20 @@ class RenewalEngineFixedStep:
         self._window[sources] = window
 
         # Screen.
-        nodes = torch.nonzero(self._infected_at > start).squeeze(1)
+        susceptible = self._infected_at > start
+        if self._wanes:
+            susceptible &= self._since < stop
+        nodes = torch.nonzero(susceptible).squeeze(1)
+        if self._wanes:
+            self._count_from(nodes, back)
         reached = self._reaches_threshold(stop, nodes)
         lost = nodes[~reached]  # if an earlier pass over this step has infected them
         lost = lost[torch.isfinite(self._infected_at[lost])] if self._repeats else lost[:0]
         nodes = nodes[reached]
         again = moved[(self._infected_at[moved] > back) & (self._infected_at[moved] <= start)]
         again = again[self._have_source_in(sources[changed], again)]
+        if self._wanes:
+            self._count_from(again, back)
         reached = self._reaches_threshold(stop, again)
         # What looked like an infection may no longer reach the threshold.
         lost = torch.cat((lost, again[~reached]))
@@ -667,6 +840,10 @@ class RenewalEngineFixedStep:
         self._moved = torch.cat((nodes[changed], lost))
         return bool(self._moved.numel())
 
+    def _earliest(self, back: float) -> float:
+        """The first time after ``back`` that events can have."""
+        return _fp32(back + max(self._length * 2.0**-12, back * 2.0**-22))
+
     def _tolerance(self, stop: float) -> float:
         """How accurate infection times are in a step that ends at ``stop``."""
         return max(self._length * 2.0**-13, stop * 2.0**-22)
@@ -677,13 +854,13 @@ class RenewalEngineFixedStep:
         Newton's method, starting from ``stop``. Every guess shrinks the bracket around the
         solution, and a guess outside of it is replaced by its middle.
         """
-        length, tolerance = self._length, self._tolerance(stop)
+        tolerance = self._tolerance(stop)
         # Strictly after ``back``, so that counts taken there stay valid.
-        earliest = _fp32(back + max(length * 2.0**-12, back * 2.0**-22))
+        earliest = self._earliest(back)
         solution = torch.full((nodes.numel(),), stop, device=self.device)
         rows = torch.arange(nodes.numel(), device=self.device)
         unsolved = torch.ones_like(rows, dtype=torch.bool)
-        threshold, moment = self._threshold[nodes], solution.clone()
+        threshold, moment = self._needed(nodes), solution.clone()
         low, high = torch.full_like(moment, back), moment.clone()
         sources = self._sources(nodes)
         for _ in range(MAX_ROUNDS):
@@ -725,7 +902,8 @@ class RenewalEngineFixedStep:
 
         Only what happens after the last restart counts. The two numbers are values of the
         integral of ``beta``. For age-dependent transmission they are times, and a third
-        number holds the dose put out before the restart.
+        number holds the dose put out before the restart. If immunity wanes, a third number
+        holds the dose of earlier infections, which stays as it is.
         """
         chosen = slice(None) if nodes is None else nodes
         begin = self._infected_at[chosen] + self._latent[chosen]
@@ -746,7 +924,13 @@ class RenewalEngineFixedStep:
         if layers > 1:  # Each row is about one layer, but has been scaled for all.
             layer = torch.arange(window.shape[0], device=self.device) % layers
             scaled = scaled[torch.arange(window.shape[0], device=self.device), :, layer]
-        return torch.where(torch.isfinite(window), scaled, window)
+        window = torch.where(torch.isfinite(window), scaled, window)
+        if not self._wanes:
+            return window
+        past = torch.zeros_like(window[:, 0])
+        if self._window is not None:
+            past = self._window[:, 2] if nodes is None else self._window[self._in_layers(nodes), 2]
+        return torch.cat((window, past[:, None]), dim=1)
 
     def _scale_time(self, when) -> torch.Tensor:
         """``when`` in the units of :meth:`_windows`, for each layer if there are several."""
@@ -773,7 +957,8 @@ class RenewalEngineFixedStep:
             until = torch.minimum(until, scaled)
         if self._age_dependent:
             return (self._hazard_dose(until - begin) - window[:, 2]).clamp_min_(0.0)
-        return (until - begin).clamp_min_(0.0)
+        dose = (until - begin).clamp_min_(0.0)
+        return window[:, 2] + dose if self._wanes else dose
 
     def _received_by(self, when: float | None, nodes: torch.Tensor | None = None):
         """Dose received by time ``when``, or in the end, by all nodes or by ``nodes``.
@@ -854,6 +1039,7 @@ class RenewalEngineFixedStep:
     @property
     def infected_at(self) -> torch.Tensor:
         """When each node was infected; infinite for the others."""
+        # If immunity wanes, only infections after its last end are known.
         return self._event_times()[0]
 
     @property
@@ -884,11 +1070,15 @@ class RenewalEngineFixedStep:
         """Current compartment of every node, computed from the event times."""
         now = self._clock()
         state = sum((times <= now).to(torch.int32) for times in self._event_times())
+        if self._wanes:  # Those who are immune until later have been infected before.
+            state = torch.where(self._by_number(self._since) > now, 3, state)
         return state if len(self._compartment) == 4 else (state - 1).clamp_min(0)
 
     @property
     def age(self) -> torch.Tensor:
         """Time spent in the current compartment; since time zero for susceptibles."""
+        if self._wanes:
+            raise ValueError("the age of nodes is not known if immunity wanes")
         now = self._clock()
         entered = torch.zeros_like(self._infected_at)
         for times in self._event_times():
@@ -906,6 +1096,11 @@ class RenewalEngineFixedStep:
         ``current_time``, in any order. The result is on the host.
         """
         times = torch.as_tensor(times, dtype=torch.float64, device="cpu").reshape(-1)
+        if self._wanes and not bool((times >= self._bound(self._steps_from_origin - 2)).all()):
+            raise ValueError(
+                "if immunity wanes, earlier infections are forgotten; count during the run "
+                "with counts_during or Simulator.run(record_every=...)"
+            )
         if not bool(((times >= 0.0) & (times <= self._now)).all()):
             raise ValueError(f"times must be between 0 and {self._now}")
         return self._compartments(self._reached(times.to(torch.float32)))
@@ -926,11 +1121,19 @@ class RenewalEngineFixedStep:
             count = torch.bincount(torch.bucketize(events, grid), minlength=grid.numel() + 1)
             reached.append(count.cumsum(0)[:-1])
         rows = torch.stack(reached, dim=1)
+        if self._wanes:  # Until then, a node is recovered from the infection before.
+            rows += (self._since[:, None] > grid).sum(0)[:, None]
         return torch.empty_like(rows).index_copy_(0, order, rows)
 
     def count_infected(self) -> int:
         """Current number of infectious nodes."""
         return int(self.count_by_state()[self.model.infected])
+
+    @property
+    def num_infections(self) -> torch.Tensor:
+        """How often each node has been infected so far."""
+        infected = (self._infected_at <= self._clock()).to(torch.int32)
+        return self._by_number(infected + self._renewals if self._wanes else infected)
 
     def infection_time_errors(self) -> torch.Tensor:
         """How far off each infection time is, estimated without another simulation.
@@ -941,6 +1144,8 @@ class RenewalEngineFixedStep:
         moves is the exact solution for its random numbers. Nodes that were not infected
         since the last change made from outside get zero.
         """
+        if self._wanes:
+            raise ValueError("errors cannot be estimated if immunity wanes; compare two steps")
         window = self._window
         self._window = self._windows()
         errors = torch.zeros_like(self._infected_at)
@@ -1012,6 +1217,9 @@ class RenewalEngineFixedStepFused(RenewalEngineFixedStep):
         self._infected_at, self._threshold = batch.infected_at, batch.threshold
         self._latent, self._infectious = batch.latent, batch.infectious
         self._isolated = batch.isolated
+        if self._wanes:
+            self._immune, self._since = batch.immune, batch.since
+            self._renewals, self._base = batch.renewals, batch._base
         self._contacts, self._numbers, self._places = batch.graph, batch.numbers, batch.places
         self._columns = batch.columns
         self.csr_strategy = "thread" if self._numbers is None else "degree"
@@ -1035,7 +1243,11 @@ class RenewalEngineFixedStepFused(RenewalEngineFixedStep):
 
     def _prepare_steps(self) -> None:
         self._window = None  # the kernels keep their own
+        self._batch.set_keys([stream_keys(self._stream, self._episode)[0]])
         self._batch.restart(self._origin)
+
+    def _largest_past_dose(self) -> float:
+        return self._batch.largest_past_dose()
 
     def _launch(self, first: int, last: int) -> None:
         # Repeated steps may run ahead.
@@ -1043,6 +1255,44 @@ class RenewalEngineFixedStepFused(RenewalEngineFixedStep):
 
     def _reached(self, times: torch.Tensor) -> torch.Tensor:
         return self._batch.reached(times)[0]
+
+
+class Rehearsal(RenewalEngineFixedStep):
+    """Goes through a run without computing anything, and writes down what has to be done.
+
+    ``Ensemble`` does the same for many runs at once: ``compute`` steps up to a number,
+    ``vaccinate``, ``recount`` doses, and ``count`` nodes at some times.
+    """
+
+    def __init__(self, engine: RenewalEngineFixedStep):
+        self.__dict__.update(engine.__dict__)
+        self.actions: list[tuple] = []
+        self.reset()
+
+    def _start_over(self) -> None:
+        pass
+
+    _draw_isolation = _withdraw = _prepare_steps = _start_over
+
+    def _check_past_doses(self, past: float) -> None:
+        pass
+
+    def _largest_past_dose(self) -> float:
+        return 0.0
+
+    def _launch(self, first: int, last: int) -> None:
+        self.actions.append(("compute", last))
+
+    def _vaccinate(self, index: int, policy: Vaccination) -> None:
+        self.actions.append(("vaccinate", index, policy, self._clock()))
+        self._restart()
+
+    def _keep_remaining_thresholds(self) -> None:
+        self.actions.append(("recount", self._clock()))
+
+    def counts_at(self, times) -> torch.Tensor:
+        self.actions.append(("count", torch.tensor(times, dtype=torch.float32)))
+        return torch.zeros(len(times), 0)
 
 
 def _fp32(value: float) -> float:

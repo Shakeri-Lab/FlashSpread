@@ -135,6 +135,13 @@ rule. The README and `results/gpu_review_check/` have the accuracy and timings b
 - With layers of contacts, a source has a window and a dose per layer, and `_columns` holds
   `source * layers + layer` for each edge. The screen kernel therefore needs no change. Tiles
   must have a power of two of entries, so the solver rounds the number of layers up.
+- If immunity wanes, a node is renewed in the step in which its immunity ends (`_renew`), one
+  step ahead of the clock. Its threshold counts from `_base`, the dose received by `_since`, which
+  is worked out again as long as sources of the step before can move. `_since` must therefore lie
+  strictly after the start of that step. Earlier infections are forgotten, so count with
+  `counts_during`. Doses are counted anew every `STEPS_PER_COUNT` steps to stay small.
+- `Ensemble` learns the order of steps, vaccinations, and counts from a `Rehearsal`, which goes
+  through the control flow of a single run without computing anything.
 - Only fixed steps have these features. `SEIRModel.prepare`, which every adaptive engine calls,
   raises if the model has any.
 - The Triton interpreter accepts code that the compiler rejects.
@@ -294,10 +301,11 @@ ruff check flashspread tests examples experiments
 For GPU tests, install `.[dev,gpu]` and run `python -m pytest -m gpu`. Before a release, submit
 `slurm/run_gpu_release_check.sbatch` and commit the record that it writes to
 `results/release/`. The record holds a digest of `flashspread/`, and `publish.yml` refuses to
-publish any other source. List every change of seeded results in `CHANGELOG.md`. The latest complete local run collects **495 tests**: the full
-invocation reports **435 passed, 60 skipped**, and `-m "not gpu"` (what CI runs) reports
-**435 passed, 2 skipped, 58 deselected**. Measured on Python 3.12.3, PyTorch 2.16.0+cpu,
-Triton 3.9.0. Quote the environment whenever you quote the counts — the skip total moves
+publish any other source. List every change of seeded results in `CHANGELOG.md`.
+
+The latest complete local run collects **628 tests**: the full invocation reports **533 passed,
+95 skipped**, and `-m "not gpu"` (what CI runs) reports **533 passed, 2 skipped, 93 deselected**.
+Measured on Python 3.12.3, PyTorch 2.16.0+cpu, Triton 3.9.0. Quote the environment whenever you quote the counts — the skip total moves
 with Triton and CUDA availability, so a bare number goes stale silently.
 
 Kernel tests that execute under `TRITON_INTERPRET=1` are gated by
