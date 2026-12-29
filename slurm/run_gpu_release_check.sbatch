@@ -4,7 +4,7 @@
 #SBATCH --gres=gpu:1
 #SBATCH -c 8
 #SBATCH --mem=48G
-#SBATCH -t 01:00:00
+#SBATCH -t 02:00:00
 #SBATCH -J fs_release_check
 #SBATCH -o gpu_release_check-%j.log
 #
